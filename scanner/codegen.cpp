@@ -467,7 +467,10 @@ void generate(const Protocol& proto, const std::filesystem::path& outdir, std::s
 
     auto          out_path = outdir / (ns + ".cppm");
     std::ofstream f(out_path);
-    if (!f) throw std::runtime_error(std::format("generate: cannot open {}", out_path.string()));
+    if (!f) {
+        std::println(std::cerr, "generate: cannot open {}", out_path.string());
+        std::exit(1);
+    }
     f << out;
 }
 

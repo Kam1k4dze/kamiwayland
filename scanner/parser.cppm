@@ -99,10 +99,16 @@ static Message parse_message(const tinyxml2::XMLElement* el, uint16_t opcode) {
 
 Protocol parse(const char* xml_path) {
     tinyxml2::XMLDocument doc;
-    if (doc.LoadFile(xml_path) != tinyxml2::XML_SUCCESS) throw std::runtime_error(std::format("parse: {}: {}", xml_path, doc.ErrorStr()));
+    if (doc.LoadFile(xml_path) != tinyxml2::XML_SUCCESS) {
+        std::println(std::cerr, "parse: {}: {}", xml_path, doc.ErrorStr());
+        std::exit(1);
+    }
 
     auto* root = doc.FirstChildElement("protocol");
-    if (!root) throw std::runtime_error(std::format("{}: no <protocol> root element", xml_path));
+    if (!root) {
+        std::println(std::cerr, "{}: no <protocol> root element", xml_path);
+        std::exit(1);
+    }
 
     Protocol proto;
     proto.name = root->Attribute("name") ? root->Attribute("name") : "";
