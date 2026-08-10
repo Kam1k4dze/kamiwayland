@@ -68,6 +68,7 @@ struct App {
     std::mt19937 rng{std::random_device{}()};
 
     bool running = true;
+    bool maximized = false;
     bool configured = false;
 };
 
@@ -344,9 +345,13 @@ int main() {
     }
 
     app.toplevel->on_close = [&](xdg::Toplevel&) { app.running = false; };
-    app.toplevel->on_configure = [&](xdg::Toplevel&, int32_t w, int32_t h, std::span<const std::byte>) {
+    app.toplevel->on_configure = [&](xdg::Toplevel&, int32_t w, int32_t h, kamiwayland::Array states) {
         if (w > 0) app.nwidth = w;
         if (h > 0) app.nheight = h;
+        // states is untyped on the wire; name the enum to read it
+        app.maximized = false;
+        for (auto st : states.as<xdg::ToplevelState>())
+            if (st == xdg::ToplevelState::maximized) app.maximized = true;
     };
 
     app.xdg_surface->on_configure = [&](xdg::Surface& surf, uint32_t serial) {

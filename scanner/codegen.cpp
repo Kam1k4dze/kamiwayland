@@ -90,7 +90,7 @@ static std::string ev_cb_type(const kscanner::Arg& arg, const kscanner::Interfac
     if (arg.type == string) return "std::string_view";
     if (arg.type == object) return "uint32_t";
     if (arg.type == fd) return "int";
-    if (arg.type == array) return "std::span<const std::byte>";
+    if (arg.type == array) return "kamiwayland::Array";
     if (arg.type == new_id) {
         bool is_local = !arg.interface.empty() && arg.interface.starts_with(pfx);
         return is_local ? std::format("std::unique_ptr<{}>", class_name(arg.interface, pfx)) : "uint32_t";
@@ -112,7 +112,7 @@ static std::pair<std::string, std::string> req_arg_cxx(const kscanner::Arg& arg,
     if (arg.type == fixed) return {"kamiwayland::Fixed", nm};
     if (arg.type == string) return {"std::string_view", nm};
     if (arg.type == fd) return {"int", std::format("kamiwayland::Fd{{{}}}", nm)};
-    if (arg.type == array) return {"std::span<const std::byte>", nm};
+    if (arg.type == array) return {"kamiwayland::Array", nm};
     if (arg.type == object) {
         bool        is_local = !arg.interface.empty() && arg.interface.starts_with(pfx);
         std::string cn = is_local ? class_name(arg.interface, pfx) : "kamiwayland::Object";
@@ -198,6 +198,7 @@ static std::string emit_enum(const kscanner::Enum& en, const kscanner::Interface
     return out;
 }
 
+
 static std::string emit_factory(const kscanner::Message& req, size_t nid, const std::string& pfx, const kscanner::Interface& iface,
                                 const kscanner::Protocol& proto) {
     const std::string ret = class_name(req.args[nid].interface, pfx);
@@ -213,8 +214,8 @@ static std::string emit_factory(const kscanner::Message& req, size_t nid, const 
     }
     std::string out;
     out += std::format("    [[nodiscard]] std::unique_ptr<{}> {}({}) {{\n", ret, req.name, params);
-    if (req.since > 1) out += std::format("        version_check({});\n", req.since);
-    out += std::format("        auto obj = alloc_child<{}>(m_version);\n", ret);
+    if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
+    out += std::format("        auto obj = alloc_object<{}>(m_version);\n", ret);
     out += std::format("        send({}{});\n", req.opcode, send_args.empty() ? "" : ", " + send_args);
     out += "        return obj;\n    }\n\n";
     return out;
@@ -237,16 +238,15 @@ static std::string emit_template_bind(const kscanner::Message& req, const std::s
     // bind<T>: caps version at the negotiated interface version
     out += "    template<kamiwayland::WaylandInterface T>\n";
     out += std::format("    [[nodiscard]] std::unique_ptr<T> {}({}) {{\n", req.name, params);
-    if (req.since > 1) out += std::format("        version_check({});\n", req.since);
+    if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out += "        const uint32_t ver = std::min(version, T::interface_version);\n";
-    out += "        auto obj = alloc_child<T>(ver);\n";
+    out += "        auto obj = alloc_object<T>(ver);\n";
     out += std::format("        send({}{});\n", req.opcode, send_args.empty() ? "" : ", " + send_args);
     out += "        return obj;\n    }\n\n";
-    // try_bind<T>: type-safe helper for on_global handlers
-    out += "    template<kamiwayland::WaylandInterface T>\n";
-    out += std::format("    bool try_{}(std::string_view iface, {}, std::unique_ptr<T>& target) {{\n", req.name, params);
-    out += std::format("        if (iface != T::interface_name) return false;\n");
-    out += std::format("        target = {}<T>({});\n", req.name, [&] {
+    // try_bind<T>: type-safe helper for on_global handlers. Below min_version the
+    // global is recognised, reported, and left unbound - true means bound, so the
+    // caller is never one version check away from a null target.
+    const std::string fwd = [&] {
         std::string args;
         for (const auto& arg : req.args) {
             if (arg.type == new_id) continue;
@@ -254,7 +254,18 @@ static std::string emit_template_bind(const kscanner::Message& req, const std::s
         }
         args += (args.empty() ? "" : ", ") + std::string("version");
         return args;
-    }());
+    }();
+    out += "    template<kamiwayland::WaylandInterface T>\n";
+    out += std::format("    bool try_{}(std::string_view iface, {}, std::unique_ptr<T>& target,\n"
+                       "                  uint32_t min_version = 1) {{\n", req.name, params);
+    out += "        if (iface != T::interface_name) return false;\n";
+    out += "        if (version < min_version) {\n";
+    out += "            std::println(std::cerr,\n"
+           "                         \"kamiwayland: {} advertises version {}, but this client needs {}\",\n"
+           "                         T::interface_name, version, min_version);\n";
+    out += "            return false;\n";
+    out += "        }\n";
+    out += std::format("        target = {}<T>({});\n", req.name, fwd);
     out += "        return true;\n    }\n\n";
     return out;
 }
@@ -273,7 +284,7 @@ static std::string emit_regular_request(const kscanner::Message& req, const std:
     }
     std::string out;
     out += std::format("    void {}({}) {{\n", req.name, params);
-    out += std::format("        version_check({});\n", req.since);
+    out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out +=
         send_args.empty() ? std::format("        send({});\n", req.opcode) : std::format("        send({}, {});\n", req.opcode, send_args);
     out += "    }\n\n";
@@ -292,7 +303,7 @@ static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interfac
         decls += std::format("            std::vector<std::byte> {0}({0}_len);\n", vn);
         decls += std::format("            s.read(reinterpret_cast<char*>({0}.data()), static_cast<std::size_t>({0}_len));\n", vn);
         decls += std::format("            s.skip((4u - ({0}_len & 3u)) & 3u);\n", vn);
-        call_args += std::format(", std::span<const std::byte>({})", vn);
+        call_args += std::format(", kamiwayland::Array(std::span<const std::byte>({}))", vn);
     } else if (arg.type == new_id && !arg.interface.empty() && arg.interface.starts_with(pfx)) {
         std::string rc = class_name(arg.interface, pfx);
         decls += std::format("            auto {0}_id = read<uint32_t>(s);\n", vn);
@@ -370,7 +381,63 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
     out += std::format("class {} final : public kamiwayland::Object {{\npublic:\n", cname);
     out += std::format("    static constexpr std::string_view interface_name    = \"{}\";\n", iface.name);
     out += std::format("    static constexpr uint32_t         interface_version = {};\n", iface.version);
-    out += "    using kamiwayland::Object::Object;\n\n";
+    out += std::format("    {}(kamiwayland::Display& d, uint32_t id, uint32_t ver)\n"
+                       "        : kamiwayland::Object(d, id, ver, interface_name) {{}}\n\n",
+                       cname);
+
+    // <request>_since / <event>_since, so an optional one is tested by name, not by
+    // literal. Requests and events can share a name; one constant covers both if
+    // they agree on the version, otherwise each is qualified so neither is silently
+    // dropped.
+    {
+        std::unordered_map<std::string, uint32_t> ev_since_by_name;
+        for (const auto& ev : iface.events)
+            if (ev.since > 1) ev_since_by_name[sanitize(ev.name)] = ev.since;
+
+        std::string            sinces;
+        std::set<std::string>  matched_events;
+        for (const auto& req : iface.requests) {
+            if (req.since <= 1) continue;
+            std::string name = sanitize(req.name);
+            auto        it = ev_since_by_name.find(name);
+            if (it == ev_since_by_name.end()) {
+                sinces += std::format("    static constexpr uint32_t {}_since = {};\n", name, req.since);
+            } else if (it->second == req.since) {
+                sinces += std::format("    static constexpr uint32_t {}_since = {};\n", name, req.since);
+                matched_events.insert(name);
+            } else {
+                sinces += std::format("    static constexpr uint32_t {}_request_since = {};\n", name, req.since);
+                sinces += std::format("    static constexpr uint32_t {}_event_since = {};\n", name, it->second);
+                matched_events.insert(name);
+            }
+        }
+        for (const auto& ev : iface.events) {
+            if (ev.since <= 1) continue;
+            std::string name = sanitize(ev.name);
+            if (matched_events.contains(name)) continue;
+            sinces += std::format("    static constexpr uint32_t {}_since = {};\n", name, ev.since);
+        }
+        if (!sinces.empty()) out += sinces + "\n";
+    }
+
+    // Declared events, so a client can check its own handler coverage.
+    {
+        std::string names;
+        for (const auto& ev : iface.events)
+            names += std::format("{}\"{}\"", names.empty() ? "" : ", ", ev.name);
+        out += std::format("    static constexpr std::array<std::string_view, {}> event_names{{{}}};\n\n", iface.events.size(), names);
+    }
+
+    // error_name(): code -> the name the XML gave it.
+    for (const auto& en : iface.enums) {
+        if (en.name != "error") continue;
+        out += "    [[nodiscard]] std::string_view error_name(uint32_t code) const noexcept override {\n";
+        out += "        switch (code) {\n";
+        for (const auto& e : en.entries)
+            out += std::format("        case {}: return \"{}\";\n", e.value, e.name);
+        out += "        default: return {};\n        }\n    }\n\n";
+        break;
+    }
 
     for (const auto& req : iface.requests) {
         if (req.is_destructor) continue;
@@ -388,10 +455,15 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
             out += emit_regular_request(req, pfx, iface, proto);
     }
 
-    if (dtor)
-        out += std::format("    void destroy() {{ if (!m_destroyed) {{ m_destroyed = true; send({}); }} }}\n"
+    if (dtor) {
+        // A destructor can itself be version-gated (wl_pointer.release is since 3).
+        // Below that the opcode does not exist: drop it locally rather than send.
+        const std::string guard =
+            dtor->since > 1 ? std::format("if (m_version >= {}) ", dtor->since) : std::string{};
+        out += std::format("    void destroy() {{ if (!m_destroyed) {{ m_destroyed = true; {}send({}); }} }}\n"
                            "    ~{}() override {{ destroy(); }}\n\n",
-                           dtor->opcode, cname);
+                           guard, dtor->opcode, cname);
+    }
 
     for (const auto& ev : iface.events) {
         std::string sig = cname + "&";

@@ -106,8 +106,40 @@ if (auto r = display.roundtrip(); !r) { /* handle */ }
 ```
 
 `try_bind<T>` compares `iface` against `T::interface_name`, caps the bound version at the minimum of the
-compositor-advertised and client-maximum versions, writes the result into `target`, and returns true if the name
-matched.
+compositor-advertised and client-maximum versions, writes the result into `target`, and returns true only when
+`target` was actually bound — so `if (reg.try_bind<T>(...)) { use(*target); }` is always safe, never a null deref.
+
+`min_version` is the version your code needs. Below it the global is recognised, reported (interface and both
+versions), and left unbound — `try_bind` returns false exactly as it would for a name that didn't match, so your own
+missing-global path handles it, instead of an abort inside a request much later:
+
+```cpp
+// wl_surface.damage_buffer is since 4
+reg.try_bind<wl::Compositor>(iface, name, ver, compositor, 4);
+```
+
+Where support is optional, test it. Every request or event with `since > 1` gets a constant:
+
+```cpp
+if (surface->version() >= wl::Surface::damage_buffer_since) surface->damage_buffer(x, y, w, h);
+if (pointer->version() >= wl::Pointer::frame_since) /* wl_pointer.frame will arrive */;
+```
+
+**Arrays:**
+
+`wl_array` is untyped on the wire, so the element type comes from the call site:
+
+```cpp
+toplevel->on_configure = [&](xdg::Toplevel&, int32_t w, int32_t h, kamiwayland::Array states) {
+    for (auto st : states.as<xdg::ToplevelState>())
+        if (st == xdg::ToplevelState::maximized) maximized = true;
+};
+```
+
+Elements are copied out one at a time, so no alignment is assumed; a trailing partial element is ignored.
+
+`states.as<T>()` is a `forward_range` (`<algorithm>`, range-`for`, `std::views` all work), including piped straight
+off the temporary — `states.as<T>() | std::views::filter(...)` needs no named variable.
 
 **Event callbacks:**
 
@@ -123,6 +155,24 @@ if (auto r = display.roundtrip(); !r) { /* handle */ }
 
 File descriptors (keymap fd, shm fd) arrive as plain `int` parameters in the relevant callbacks, extracted from
 ancillary socket data.
+
+Each interface carries the events it declares, so a client can check its own coverage without reading the XML:
+
+```cpp
+static_assert(wl::Pointer::event_names.size() == 11);
+```
+
+**Errors:**
+
+`wl_display.error` is fatal — the connection is finished. The message names the object and, where the interface
+declares an `error` enum, the code:
+
+```
+xdg_surface (id 7) error 6 (defunct_role_object): xdg_surface must be destroyed after its role object
+```
+
+Some protocols require one object to be destroyed before another. The XML does not encode that, so it is not checked;
+the error name is what tells you which rule you broke.
 
 **Event loop:**
 
@@ -265,8 +315,10 @@ if (auto r = display.roundtrip(); !r) { /* r.error() */ }
 
 ### RAII and version safety
 
-Each object's destructor sends the protocol destroy request automatically. `try_bind<T>` caps the bound version at
-the minimum of the compositor-advertised and client-maximum versions. Requests with a `since` attribute check the
+Each object's destructor sends the protocol destroy request automatically, or nothing at all if the request doesn't
+exist yet at the negotiated version (`wl_pointer.release` is since 3 — a `Pointer` bound below that just drops on
+destruction, since the compositor has no opcode for it either way). `try_bind<T>` caps the bound version at the
+minimum of the compositor-advertised and client-maximum versions. Requests with a `since` attribute check the
 negotiated version at the call site and abort with a diagnostic rather than sending an invalid request the compositor
 will reject with a fatal error.
 

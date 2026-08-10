@@ -16,9 +16,84 @@ concept WaylandInterface = requires {
     { T::interface_version } -> std::convertible_to<uint32_t>;
 };
 
+// wl_array argument. Untyped on the wire, so the element type comes from the call
+// site via as<T>().
+class Array {
+public:
+    Array() = default;
+    Array(std::span<const std::byte> bytes) noexcept : m_bytes(bytes) {}
+
+    [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return m_bytes; }
+
+    // Elements are copied out one at a time, so nothing is assumed about the
+    // payload's alignment. A trailing partial element cannot occur in a
+    // well-formed message and is ignored.
+    template<class T>
+        requires std::is_trivially_copyable_v<T>
+    class View {
+    public:
+        explicit View(std::span<const std::byte> b) noexcept : m_bytes(b) {}
+
+        class iterator {
+        public:
+            using iterator_category = std::forward_iterator_tag;
+            using value_type = T;
+            using difference_type = std::ptrdiff_t;
+
+            iterator() = default;
+            iterator(const std::byte* p, const std::byte* end) noexcept : m_p(p), m_end(end) {}
+
+            [[nodiscard]] T operator*() const noexcept {
+                T v{};
+                std::memcpy(&v, m_p, sizeof(T));
+                return v;
+            }
+            iterator& operator++() noexcept {
+                m_p += sizeof(T);
+                return *this;
+            }
+            iterator operator++(int) noexcept {
+                auto c = *this;
+                ++*this;
+                return c;
+            }
+            [[nodiscard]] bool operator==(const iterator& o) const noexcept {
+                return left() < sizeof(T) ? o.left() < sizeof(T) : m_p == o.m_p;
+            }
+
+        private:
+            [[nodiscard]] std::size_t left() const noexcept { return m_p && m_end > m_p ? static_cast<std::size_t>(m_end - m_p) : 0; }
+            const std::byte*          m_p{};
+            const std::byte*          m_end{};
+        };
+
+        [[nodiscard]] iterator begin() const noexcept { return {m_bytes.data(), m_bytes.data() + m_bytes.size()}; }
+        [[nodiscard]] iterator end() const noexcept {
+            auto e = m_bytes.data() + m_bytes.size();
+            return {e, e};
+        }
+        [[nodiscard]] std::size_t size() const noexcept { return m_bytes.size() / sizeof(T); }
+        [[nodiscard]] bool        empty() const noexcept { return size() == 0; }
+        [[nodiscard]] T           operator[](std::size_t i) const noexcept {
+            T v{};
+            std::memcpy(&v, m_bytes.data() + i * sizeof(T), sizeof(T));
+            return v;
+        }
+
+    private:
+        std::span<const std::byte> m_bytes;
+    };
+
+    template<class T> [[nodiscard]] View<T> as() const noexcept { return View<T>{m_bytes}; }
+
+private:
+    std::span<const std::byte> m_bytes;
+};
+
 class Object {
 public:
-    Object(Display& display, uint32_t id, uint32_t version);
+    // interface is passed, not virtual - ~Object needs it after the derived part is gone.
+    Object(Display& display, uint32_t id, uint32_t version, std::string_view interface);
     virtual ~Object();
 
     Object(const Object&) = delete;
@@ -27,12 +102,20 @@ public:
     [[nodiscard]] uint32_t id() const noexcept { return m_id; }
     [[nodiscard]] uint32_t version() const noexcept { return m_version; }
 
+    [[nodiscard]] std::string_view interface() const noexcept { return m_interface; }
+    // Name of a code from this interface's error enum; empty if it declares none.
+    [[nodiscard]] virtual std::string_view error_name(uint32_t) const noexcept { return {}; }
+
     virtual void dispatch(uint16_t opcode, std::span<const std::byte> payload) = 0;
 
 protected:
-    void version_check(uint32_t required) const noexcept {
+    // The compositor has no opcode above the negotiated version - a bug, not a
+    // runtime condition. For optional support, test the generated *_since constant
+    // instead of calling straight into this.
+    void version_check(uint32_t required, std::string_view request) const noexcept {
         if (m_version < required) {
-            std::println(std::cerr, "kamiwayland: request requires version {} but object version is {}", required, m_version);
+            std::println(std::cerr, "kamiwayland: {}.{} requires version {}, but this object was bound at version {}", interface(), request,
+                         required, m_version);
             std::abort();
         }
     }
@@ -43,14 +126,15 @@ protected:
         do_send(opcode, buf);
     }
 
-    template<WaylandInterface T> [[nodiscard]] std::unique_ptr<T> alloc_child(uint32_t ver) {
+    template<WaylandInterface T> [[nodiscard]] std::unique_ptr<T> alloc_object(uint32_t ver) {
         return std::make_unique<T>(m_display, do_alloc_id(), ver);
     }
 
-    Display& m_display;
-    uint32_t m_id;
-    uint32_t m_version;
-    bool     m_destroyed = false;
+    Display&         m_display;
+    uint32_t         m_id;
+    uint32_t         m_version;
+    std::string_view m_interface;
+    bool             m_destroyed = false;
 
 private:
     void     do_send(uint16_t opcode, const MsgBuf& buf);
@@ -132,6 +216,10 @@ private:
     uint32_t                         m_next_id = 2;
 };
 
+inline MsgBuf& operator<<(MsgBuf& buf, Array a) {
+    return buf << a.bytes();
+}
+
 // MsgBuf overloads for encoding object IDs in request arguments.
 // Non-null Object& → its id. Object* → id or 0 for null (nullable object args).
 inline MsgBuf& operator<<(MsgBuf& buf, const Object& obj) {
@@ -152,7 +240,7 @@ struct SyncCallback final : Object {
     static constexpr std::string_view interface_name = "wl_callback";
     static constexpr uint32_t         interface_version = 1;
     bool                              done = false;
-    using Object::Object;
+    SyncCallback(Display& d, uint32_t id, uint32_t ver) : Object(d, id, ver, interface_name) {}
     void dispatch(uint16_t opcode, std::span<const std::byte>) override {
         if (opcode == 0) {
             done = true;
@@ -161,7 +249,11 @@ struct SyncCallback final : Object {
     }
 };
 
-inline Object::Object(Display& d, uint32_t id, uint32_t version) : m_display(d), m_id(id), m_version(version) {
+inline Object::Object(Display& d, uint32_t id, uint32_t version, std::string_view iface)
+    : m_display(d)
+    , m_id(id)
+    , m_version(version)
+    , m_interface(iface) {
     d.register_object(this);
 }
 
@@ -191,7 +283,14 @@ inline void Display::handle_display_event(uint16_t opcode, std::span<const std::
             auto id = wire::read<uint32_t>(s);
             auto code = wire::read<uint32_t>(s);
             auto msg = wire::read<std::string>(s);
-            m_error = std::format("wl error obj={} code={}: {}", id, code, msg);
+            // A bare id means nothing to whoever reads m_error - name the interface too.
+            std::string_view iface = "unknown-object", ename;
+            if (auto it = m_objects.find(id); it != m_objects.end()) {
+                iface = it->second->interface();
+                ename = it->second->error_name(code);
+            }
+            m_error = ename.empty() ? std::format("{} (id {}) error {}: {}", iface, id, code, msg)
+                                    : std::format("{} (id {}) error {} ({}): {}", iface, id, code, ename, msg);
             if (on_error) on_error(id, code, *m_error);
             break;
         }
