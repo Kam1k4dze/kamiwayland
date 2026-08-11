@@ -13,6 +13,38 @@ using std::uint32_t;
 
 export namespace kamiwayland {
 
+// A received descriptor. Events carry fds the client must close, so one arrives
+// already owned instead of as a bare int no one is responsible for closing - an
+// unhandled event then closes it instead of leaking it. Fd (wire) is the outbound
+// direction and stays a borrowed int: the wire writes it and does not own it.
+class OwnedFd {
+public:
+    OwnedFd() = default;
+    explicit OwnedFd(int fd) noexcept : m_fd(fd) {}
+    ~OwnedFd() { reset(); }
+
+    OwnedFd(const OwnedFd&) = delete;
+    OwnedFd& operator=(const OwnedFd&) = delete;
+    OwnedFd(OwnedFd&& o) noexcept : m_fd(std::exchange(o.m_fd, -1)) {}
+    OwnedFd& operator=(OwnedFd&& o) noexcept {
+        if (this != &o) {
+            reset();
+            m_fd = std::exchange(o.m_fd, -1);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] int      get() const noexcept { return m_fd; }
+    [[nodiscard]] explicit operator bool() const noexcept { return m_fd >= 0; }
+    [[nodiscard]] int      release() noexcept { return std::exchange(m_fd, -1); }
+    void                   reset() noexcept {
+        if (m_fd >= 0) ::close(std::exchange(m_fd, -1));
+    }
+
+private:
+    int m_fd = -1;
+};
+
 class Connection {
 public:
     struct Message {

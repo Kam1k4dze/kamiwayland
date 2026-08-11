@@ -18,6 +18,10 @@ concept WaylandInterface = requires {
 
 // wl_array argument. Untyped on the wire, so the element type comes from the call
 // site via as<T>().
+//
+// Borrowed, like std::string_view: the bytes live in the event being dispatched and
+// are gone when the handler returns. To keep them, copy the elements out with
+// std::ranges::to<std::vector>() on as<T>().
 class Array {
 public:
     Array() = default;
@@ -108,6 +112,10 @@ public:
 
     virtual void dispatch(uint16_t opcode, std::span<const std::byte> payload) = 0;
 
+    // True once the wire object is gone - either destroy() was sent, or the
+    // compositor destroyed it by delivering a destructor event.
+    [[nodiscard]] bool destroyed() const noexcept { return m_destroyed; }
+
 protected:
     // The compositor has no opcode above the negotiated version - a bug, not a
     // runtime condition. For optional support, test the generated *_since constant
@@ -130,6 +138,10 @@ protected:
         return std::make_unique<T>(m_display, do_alloc_id(), ver);
     }
 
+    // Hand an object the compositor will destroy to the Display, which reaps it
+    // once its destructor event has been dispatched.
+    void own_object(std::unique_ptr<Object> obj) { do_own(std::move(obj)); }
+
     Display&         m_display;
     uint32_t         m_id;
     uint32_t         m_version;
@@ -139,6 +151,7 @@ protected:
 private:
     void     do_send(uint16_t opcode, const MsgBuf& buf);
     uint32_t do_alloc_id();
+    void     do_own(std::unique_ptr<Object> obj);
 };
 
 class Display {
@@ -174,6 +187,7 @@ public:
             auto it = m_objects.find(msg->obj_id);
             if (it != m_objects.end()) it->second->dispatch(msg->opcode, msg->payload);
         }
+        if (!m_owned.empty()) std::erase_if(m_owned, [](const std::unique_ptr<Object>& o) { return o->destroyed(); });
         // After a wl_display.error the connection is permanently broken.
         if (m_error) return std::unexpected(*m_error);
         return {};
@@ -185,8 +199,23 @@ public:
 
     [[nodiscard]] std::expected<void, std::string> roundtrip();
 
-    void register_object(Object* obj) { m_objects.emplace(obj->id(), obj); }
+    // A collision means an id outlived its holder - ids are only reused once the
+    // compositor frees them, so this is a bug. Abort instead of silently losing
+    // dispatch for one side of it.
+    void register_object(Object* obj) {
+        auto [it, inserted] = m_objects.emplace(obj->id(), obj);
+        if (!inserted) {
+            std::println(std::cerr, "kamiwayland: object id {} is still live as {}, so {} cannot claim it", obj->id(),
+                         it->second->interface(), obj->interface());
+            std::abort();
+        }
+    }
     void unregister_object(uint32_t id) { m_objects.erase(id); }
+
+    // Reaped after dispatch returns, never during: the generated dispatch writes to
+    // the object after the handler returns, so freeing it from inside the handler
+    // would be a use-after-free.
+    void own(std::unique_ptr<Object> obj) { m_owned.push_back(std::move(obj)); }
 
     [[nodiscard]] uint32_t alloc_id() {
         if (!m_free_ids.empty()) {
@@ -209,11 +238,12 @@ private:
 
     void handle_display_event(uint16_t opcode, std::span<const std::byte> payload);
 
-    Connection                       m_conn;
-    std::flat_map<uint32_t, Object*> m_objects;
-    std::vector<uint32_t>            m_free_ids;
-    std::optional<std::string>       m_error;
-    uint32_t                         m_next_id = 2;
+    Connection                           m_conn;
+    std::flat_map<uint32_t, Object*>     m_objects;
+    std::vector<std::unique_ptr<Object>> m_owned;
+    std::vector<uint32_t>                m_free_ids;
+    std::optional<std::string>           m_error;
+    uint32_t                             m_next_id = 2;
 };
 
 inline MsgBuf& operator<<(MsgBuf& buf, Array a) {
@@ -267,6 +297,10 @@ inline void Object::do_send(uint16_t opcode, const MsgBuf& buf) {
 
 inline uint32_t Object::do_alloc_id() {
     return m_display.alloc_id();
+}
+
+inline void Object::do_own(std::unique_ptr<Object> obj) {
+    m_display.own(std::move(obj));
 }
 
 inline std::expected<void, std::string> Display::roundtrip() {

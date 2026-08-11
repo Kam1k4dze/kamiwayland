@@ -89,7 +89,7 @@ static std::string ev_cb_type(const kscanner::Arg& arg, const kscanner::Interfac
     if (arg.type == fixed) return "kamiwayland::Fixed";
     if (arg.type == string) return "std::string_view";
     if (arg.type == object) return "uint32_t";
-    if (arg.type == fd) return "int";
+    if (arg.type == fd) return "kamiwayland::OwnedFd";
     if (arg.type == array) return "kamiwayland::Array";
     if (arg.type == new_id) {
         bool is_local = !arg.interface.empty() && arg.interface.starts_with(pfx);
@@ -199,8 +199,74 @@ static std::string emit_enum(const kscanner::Enum& en, const kscanner::Interface
 }
 
 
+// A one-shot completion object: no requests of its own, exactly one event, and that
+// event is a destructor. wl_callback is the only interface shaped this way today, but
+// the check is structural rather than a name match, so a future interface with the
+// same shape is picked up without this code changing.
+static const kscanner::Interface* one_shot(const std::string& name, const kscanner::Protocol& proto) {
+    for (const auto& i : proto.interfaces) {
+        if (i.name != name) continue;
+        const bool shape = i.requests.empty() && i.events.size() == 1 && i.events[0].is_destructor;
+        return shape ? &i : nullptr;
+    }
+    return nullptr;
+}
+
+// Shared by the member-function and free-function one-shot factories below.
+struct CbSig {
+    std::string types, params, fwd;
+};
+static CbSig event_cb_sig(const kscanner::Message& ev, const kscanner::Interface& target, const kscanner::Protocol& proto,
+                          const std::string& pfx) {
+    CbSig sig;
+    for (const auto& a : ev.args) {
+        const std::string t = ev_cb_type(a, target, proto, pfx);
+        sig.types += (sig.types.empty() ? "" : ", ") + t;
+        sig.params += (sig.params.empty() ? "" : ", ") + t + " " + sanitize(a.name);
+        sig.fwd += (sig.fwd.empty() ? "" : ", ") + std::format("std::move({})", sanitize(a.name));
+    }
+    return sig;
+}
+
+// A request that creates a one-shot takes a completion callback instead of returning
+// the object; the Display owns it and reaps it once the event has fired.
+static std::string emit_one_shot_factory(const kscanner::Message& req, size_t nid, const std::string& pfx,
+                                         const kscanner::Interface& iface, const kscanner::Protocol& proto,
+                                         const kscanner::Interface& target) {
+    const std::string cls = class_name(req.args[nid].interface, pfx);
+    const auto&       ev = target.events[0];
+    const CbSig       sig = event_cb_sig(ev, target, proto, pfx);
+    const std::string &cb_types = sig.types, &cb_params = sig.params, &cb_fwd = sig.fwd;
+
+    std::string params, send_args;
+    for (const auto& arg : req.args) {
+        if (arg.type == new_id) {
+            send_args += (send_args.empty() ? "" : ", ") + std::string("obj->id()");
+            continue;
+        }
+        auto [pt, se] = req_arg_cxx(arg, pfx, iface, proto);
+        params += (params.empty() ? "" : ", ") + pt + " " + sanitize(arg.name);
+        send_args += (send_args.empty() ? "" : ", ") + se;
+    }
+    const std::string handler = std::format("std::function<void({})>", cb_types);
+    params += (params.empty() ? "" : ", ") + handler + " on_" + ev.name;
+
+    std::string out;
+    out += std::format("    void {}({}) {{\n", req.name, params);
+    if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
+    out += std::format("        auto obj = alloc_object<{}>(m_version);\n", cls);
+    out += std::format("        obj->on_{} = [cb = std::move(on_{})]({}&{}{}) {{\n", ev.name, ev.name, cls,
+                       cb_params.empty() ? "" : ", ", cb_params);
+    out += std::format("            if (cb) cb({});\n        }};\n", cb_fwd);
+    out += std::format("        send({}{});\n", req.opcode, send_args.empty() ? "" : ", " + send_args);
+    out += "        own_object(std::move(obj));\n    }\n\n";
+    return out;
+}
+
 static std::string emit_factory(const kscanner::Message& req, size_t nid, const std::string& pfx, const kscanner::Interface& iface,
                                 const kscanner::Protocol& proto) {
+    if (const kscanner::Interface* t = one_shot(req.args[nid].interface, proto))
+        return emit_one_shot_factory(req, nid, pfx, iface, proto, *t);
     const std::string ret = class_name(req.args[nid].interface, pfx);
     std::string       params, send_args;
     for (const auto& arg : req.args) {
@@ -296,8 +362,8 @@ static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interfac
     std::string vn = sanitize(arg.name);
 
     if (arg.type == fd) {
-        decls += std::format("            int {} = m_display.take_fd();\n", vn);
-        call_args += ", " + vn;
+        decls += std::format("            kamiwayland::OwnedFd {}{{m_display.take_fd()}};\n", vn);
+        call_args += std::format(", std::move({})", vn);
     } else if (arg.type == array) {
         decls += std::format("            auto {0}_len = read<uint32_t>(s);\n", vn);
         decls += std::format("            std::vector<std::byte> {0}({0}_len);\n", vn);
@@ -478,7 +544,28 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
     return out;
 }
 
-static std::string emit_display_helpers(const kscanner::Interface& display_iface, const std::string& pfx) {
+// wl_display's own one-shot requests (sync -> wl_callback) take the same shape as
+// emit_one_shot_factory, but as a free function: there is no Object to own the
+// callback, so it goes straight into the Display.
+static std::string emit_display_one_shot(const kscanner::Message& req, size_t nid, const std::string& pfx,
+                                         const kscanner::Protocol& proto, const kscanner::Interface& target) {
+    const std::string cls = class_name(req.args[nid].interface, pfx);
+    const auto&       ev = target.events[0];
+    const CbSig       sig = event_cb_sig(ev, target, proto, pfx);
+
+    std::string out;
+    out += std::format("inline void {}(kamiwayland::Display& d, std::function<void({})> on_{}) {{\n", sanitize(req.name),
+                       sig.types, ev.name);
+    out += std::format("    auto obj = d.request_object<{}>({});\n", cls, req.opcode);
+    out += std::format("    obj->on_{} = [cb = std::move(on_{})]({}&{}{}) {{\n", ev.name, ev.name, cls,
+                       sig.params.empty() ? "" : ", ", sig.params);
+    out += std::format("        if (cb) cb({});\n    }};\n", sig.fwd);
+    out += "    d.own(std::move(obj));\n}\n\n";
+    return out;
+}
+
+static std::string emit_display_helpers(const kscanner::Interface& display_iface, const std::string& pfx,
+                                        const kscanner::Protocol& proto) {
     std::string out;
     for (const auto& en : display_iface.enums)
         out += emit_enum(en, display_iface, pfx);
@@ -491,6 +578,10 @@ static std::string emit_display_helpers(const kscanner::Interface& display_iface
                 break;
             }
         if (nid < 0) continue;
+        if (const kscanner::Interface* t = one_shot(req.args[nid].interface, proto)) {
+            out += emit_display_one_shot(req, nid, pfx, proto, *t);
+            continue;
+        }
         const std::string ret = class_name(req.args[nid].interface, pfx);
         out += std::format("inline std::unique_ptr<{}> {}(kamiwayland::Display& d) {{\n", ret, sanitize(req.name));
         out += std::format("    return d.request_object<{}>({});\n", ret, req.opcode);
@@ -532,7 +623,7 @@ void generate(const Protocol& proto, const std::filesystem::path& outdir, std::s
 
     for (const auto& iface : proto.interfaces) {
         if (iface.name != "wl_display") continue;
-        out += emit_display_helpers(iface, pfx);
+        out += emit_display_helpers(iface, pfx, proto);
     }
 
     out += std::format("}} // namespace {}\n", ns);

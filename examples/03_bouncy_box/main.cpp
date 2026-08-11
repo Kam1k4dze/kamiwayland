@@ -56,8 +56,7 @@ struct App {
     int32_t width = 800, height = 600;
     int32_t nwidth = 800, nheight = 600; // compositor-requested size
 
-    std::unique_ptr<wl::Callback> frame_cb;
-    uint32_t                      last_ms = 0;
+    uint32_t last_ms = 0;
 
     float bx = 370.0f, by = 270.0f;
     float vx = BASE_SPEED * 0.707f, vy = BASE_SPEED * 0.707f;
@@ -219,9 +218,6 @@ static void update_and_draw(App& app, App::Slot& slot, uint32_t ms) {
 static void request_frame(App& app);
 
 static void on_frame(App& app, uint32_t ms) {
-    // request_frame will overwrite app.frame_cb; move first so the lambda we're executing inside stays alive
-    auto old_cb = std::move(app.frame_cb);
-
     // Resize immediately - waiting for slot release can deadlock against the compositor.
     if (app.nwidth != app.width || app.nheight != app.height) {
         app.width = app.nwidth;
@@ -246,9 +242,10 @@ static void on_frame(App& app, uint32_t ms) {
 }
 
 static void request_frame(App& app) {
-    // frame callback fires once when the compositor is ready to show the next frame - paces the render loop
-    app.frame_cb = app.surface->frame();
-    app.frame_cb->on_done = [&app](wl::Callback&, uint32_t ms) { on_frame(app, ms); };
+    // Fires once when the compositor is ready to show the next frame - this is what
+    // paces the render loop. Nothing to hold: the callback is destroyed by the
+    // compositor, so the library owns it and reaps it once it has fired.
+    app.surface->frame([&app](uint32_t ms) { on_frame(app, ms); });
 }
 
 int main() {
@@ -277,9 +274,8 @@ int main() {
             app.seat->on_capabilities = [&](wl::Seat&, wl::SeatCapability caps) {
                 if (wl::has(caps, wl::SeatCapability::keyboard) && !app.keyboard) {
                     app.keyboard = app.seat->get_keyboard();
-                    app.keyboard->on_keymap = [](wl::Keyboard&, wl::KeyboardKeymapFormat, int fd, uint32_t) {
-                        close(fd);
-                    }; // compositor sends the keymap as an fd; close it since we don't use xkbcommon
+                    // wl_keyboard.keymap carries an fd. Left unhandled on purpose: we
+                    // don't use xkbcommon, and an fd nobody takes is closed for us.
                     app.keyboard->on_key = [&](wl::Keyboard&, uint32_t, uint32_t, uint32_t key, wl::KeyboardKeyState state) {
                         if (state != wl::KeyboardKeyState::pressed) return;
                         switch (key) {

@@ -153,8 +153,36 @@ seat->on_capabilities = [&](wl::Seat& s, wl::SeatCapability caps) {
 if (auto r = display.roundtrip(); !r) { /* handle */ }
 ```
 
-File descriptors (keymap fd, shm fd) arrive as plain `int` parameters in the relevant callbacks, extracted from
-ancillary socket data.
+**File descriptors:**
+
+An fd carried by an event (`wl_keyboard.keymap`, `wl_data_source.send`) arrives as a move-only `OwnedFd` rather than a
+bare `int` — nobody has to remember to close it, and an event left with no handler still closes it instead of leaking
+it:
+
+```cpp
+kb->on_keymap = [](wl::Keyboard&, wl::KeyboardKeymapFormat, kamiwayland::OwnedFd fd, uint32_t size) {
+    my_keymap(fd.get(), size);   // still owned here, closed when fd goes out of scope
+};                               // or take it: int raw = fd.release();
+```
+
+Fds going the other way, in requests, stay plain `int` — the wire writes them and does not own them.
+
+**One-shot callbacks:**
+
+`wl_callback` is destroyed by the compositor when it fires, so there is nothing for a client to hold. Requests that
+create one take a handler instead of returning the object:
+
+```cpp
+void on_frame(uint32_t ms) {
+    render(ms);
+    surface->frame(on_frame);   // the next callback is requested from inside the last
+}
+```
+
+The object is owned by the `Display` and reaped once the event has been dispatched. This applies to any interface
+with the same shape — one event, that event a destructor, no requests — read off the XML rather than by name.
+
+**Event names:**
 
 Each interface carries the events it declares, so a client can check its own coverage without reading the XML:
 
