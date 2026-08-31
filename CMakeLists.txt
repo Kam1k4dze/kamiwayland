@@ -52,6 +52,7 @@ target_sources(kscanner
 )
 
 set_target_properties(kscanner PROPERTIES CXX_MODULE_STD ON)
+target_compile_options(kscanner PRIVATE -fno-exceptions -fno-rtti)
 target_link_libraries(kscanner PRIVATE tinyxml2)
 
 # kscanner_add_protocols(target name xml [name xml ...])
