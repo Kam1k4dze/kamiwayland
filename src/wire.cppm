@@ -101,7 +101,9 @@ public:
     void read(char* dest, std::size_t n) noexcept {
         std::size_t avail = static_cast<std::size_t>(m_end - m_cur);
         std::size_t count = std::min(n, avail);
-        std::memcpy(dest, m_cur, count);
+        // memcpy requires non-null args even at n==0, but an empty
+        // destination vector's data() is null under libc++.
+        if (count) std::memcpy(dest, m_cur, count);
         m_cur += count;
     }
 
