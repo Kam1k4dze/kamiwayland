@@ -139,7 +139,8 @@ protected:
     }
 
     // Hand an object the compositor will destroy to the Display, which reaps it
-    // once its destructor event has been dispatched.
+    // once destroyed() is set - or when this object is, if that comes first, so
+    // a callback closure can safely capture `this` like any other handler here.
     void own_object(std::unique_ptr<Object> obj) { do_own(std::move(obj)); }
 
     Display&         m_display;
@@ -187,7 +188,7 @@ public:
             auto it = m_objects.find(msg->obj_id);
             if (it != m_objects.end()) it->second->dispatch(msg->opcode, msg->payload);
         }
-        if (!m_owned.empty()) std::erase_if(m_owned, [](const std::unique_ptr<Object>& o) { return o->destroyed(); });
+        if (!m_owned.empty()) std::erase_if(m_owned, [](const auto& p) { return p.second->destroyed(); });
         // After a wl_display.error the connection is permanently broken.
         if (m_error) return std::unexpected(*m_error);
         return {};
@@ -214,8 +215,15 @@ public:
 
     // Reaped after dispatch returns, never during: the generated dispatch writes to
     // the object after the handler returns, so freeing it from inside the handler
-    // would be a use-after-free.
-    void own(std::unique_ptr<Object> obj) { m_owned.push_back(std::move(obj)); }
+    // would be a use-after-free. owner_id 0 means no scoping owner (the display's
+    // own sync()) - real object ids start at 2, so forget_owned_by never matches it.
+    void own(std::unique_ptr<Object> obj) { m_owned.emplace_back(0u, std::move(obj)); }
+    void own(uint32_t owner_id, std::unique_ptr<Object> obj) { m_owned.emplace_back(owner_id, std::move(obj)); }
+
+    // Called from ~Object() so a pending callback can never fire into a destroyed owner.
+    void forget_owned_by(uint32_t owner_id) {
+        std::erase_if(m_owned, [owner_id](const auto& p) { return p.first == owner_id; });
+    }
 
     [[nodiscard]] uint32_t alloc_id() {
         if (!m_free_ids.empty()) {
@@ -238,12 +246,12 @@ private:
 
     void handle_display_event(uint16_t opcode, std::span<const std::byte> payload);
 
-    Connection                           m_conn;
-    std::flat_map<uint32_t, Object*>     m_objects;
-    std::vector<std::unique_ptr<Object>> m_owned;
-    std::vector<uint32_t>                m_free_ids;
-    std::optional<std::string>           m_error;
-    uint32_t                             m_next_id = 2;
+    Connection                                                m_conn;
+    std::flat_map<uint32_t, Object*>                          m_objects;
+    std::vector<std::pair<uint32_t, std::unique_ptr<Object>>> m_owned;
+    std::vector<uint32_t>                                     m_free_ids;
+    std::optional<std::string>                                m_error;
+    uint32_t                                                  m_next_id = 2;
 };
 
 inline MsgBuf& operator<<(MsgBuf& buf, Array a) {
@@ -288,6 +296,7 @@ inline Object::Object(Display& d, uint32_t id, uint32_t version, std::string_vie
 }
 
 inline Object::~Object() {
+    m_display.forget_owned_by(m_id);
     m_display.unregister_object(m_id);
 }
 
@@ -300,7 +309,7 @@ inline uint32_t Object::do_alloc_id() {
 }
 
 inline void Object::do_own(std::unique_ptr<Object> obj) {
-    m_display.own(std::move(obj));
+    m_display.own(m_id, std::move(obj));
 }
 
 inline std::expected<void, std::string> Display::roundtrip() {
