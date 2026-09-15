@@ -5,6 +5,7 @@ import std;
 
 using std::uint16_t;
 using std::uint32_t;
+using std::uint8_t;
 
 export namespace kamiwayland {
 
@@ -96,8 +97,12 @@ private:
 
 class Object {
 public:
-    // interface is passed, not virtual - ~Object needs it after the derived part is gone.
-    Object(Display& display, uint32_t id, uint32_t version, std::string_view interface);
+    // interface and event_fd_counts are passed, not virtual or looked up -
+    // ~Object needs both after the derived part is gone (see unregister_object).
+    // event_fd_counts[opcode] is how many 'h'-type arguments that event has;
+    // {} (the default) means none of this interface's events carry any fds.
+    Object(Display& display, uint32_t id, uint32_t version, std::string_view interface,
+           std::span<const uint8_t> event_fd_counts = {});
     virtual ~Object();
 
     Object(const Object&) = delete;
@@ -143,11 +148,12 @@ protected:
     // a callback closure can safely capture `this` like any other handler here.
     void own_object(std::unique_ptr<Object> obj) { do_own(std::move(obj)); }
 
-    Display&         m_display;
-    uint32_t         m_id;
-    uint32_t         m_version;
-    std::string_view m_interface;
-    bool             m_destroyed = false;
+    Display&                  m_display;
+    uint32_t                  m_id;
+    uint32_t                  m_version;
+    std::string_view          m_interface;
+    std::span<const uint8_t>  m_event_fd_counts;
+    bool                      m_destroyed = false;
 
 private:
     void     do_send(uint16_t opcode, const MsgBuf& buf);
@@ -184,9 +190,22 @@ public:
         // fds are consumed lazily via take_fd() during dispatch (FIFO across messages)
         if (msg->obj_id == 1) {
             handle_display_event(msg->opcode, msg->payload);
-        } else {
-            auto it = m_objects.find(msg->obj_id);
-            if (it != m_objects.end()) it->second->dispatch(msg->opcode, msg->payload);
+        } else if (auto it = m_objects.find(msg->obj_id); it != m_objects.end()) {
+            it->second->dispatch(msg->opcode, msg->payload);
+        } else if (auto zit = m_zombies.find(msg->obj_id); zit != m_zombies.end()) {
+            // The object was destroyed locally (its id isn't reused until the
+            // compositor's delete_id confirms it), but the wire doesn't know that -
+            // this event, and any fds it carries, are already in flight and must
+            // still be drained in order, or a later fd-bearing event gets handed
+            // someone else's fd.
+            if (msg->opcode < zit->second.size()) {
+                for (uint8_t n = zit->second[msg->opcode]; n > 0; --n)
+                    OwnedFd{take_fd()};
+            } else {
+                // Opcode beyond what this zombie's table knows - same "can't tell how
+                // many fds it carried" problem as an unknown opcode on a live object.
+                report_unknown_opcode("(destroyed object)", msg->obj_id, msg->opcode);
+            }
         }
         if (!m_owned.empty()) std::erase_if(m_owned, [](const auto& p) { return p.second->destroyed(); });
         // After a wl_display.error the connection is permanently broken.
@@ -211,7 +230,11 @@ public:
             std::abort();
         }
     }
-    void unregister_object(uint32_t id) { m_objects.erase(id); }
+    // event_fd_counts is the dying object's own table - see m_zombies below.
+    void unregister_object(uint32_t id, std::span<const uint8_t> event_fd_counts) {
+        m_objects.erase(id);
+        if (!event_fd_counts.empty()) m_zombies.insert_or_assign(id, event_fd_counts);
+    }
 
     // Reaped after dispatch returns, never during: the generated dispatch writes to
     // the object after the handler returns, so freeing it from inside the handler
@@ -239,6 +262,13 @@ public:
         std::ignore = m_conn.send(obj_id, opcode, payload, fds);
     }
 
+    // Unlike version_check's abort: this is the compositor's fault, not a local
+    // bug, so it's reported through the same channel as wl_display.error instead.
+    void report_unknown_opcode(std::string_view interface, uint32_t id, uint16_t opcode) {
+        if (!m_error)
+            m_error = std::format("{}#{}: received unknown opcode {} (protocol/version mismatch with compositor)", interface, id, opcode);
+    }
+
     std::function<void(uint32_t obj_id, uint32_t code, std::string_view msg)> on_error;
 
 private:
@@ -248,6 +278,9 @@ private:
 
     Connection                                                m_conn;
     std::flat_map<uint32_t, Object*>                          m_objects;
+    // Ids destroyed locally but not yet confirmed free by delete_id - see
+    // dispatch_once's use of this and unregister_object's docs.
+    std::flat_map<uint32_t, std::span<const uint8_t>>          m_zombies;
     std::vector<std::pair<uint32_t, std::unique_ptr<Object>>> m_owned;
     std::vector<uint32_t>                                     m_free_ids;
     std::optional<std::string>                                m_error;
@@ -287,17 +320,19 @@ struct SyncCallback final : Object {
     }
 };
 
-inline Object::Object(Display& d, uint32_t id, uint32_t version, std::string_view iface)
+inline Object::Object(Display& d, uint32_t id, uint32_t version, std::string_view iface,
+                      std::span<const uint8_t> event_fd_counts)
     : m_display(d)
     , m_id(id)
     , m_version(version)
-    , m_interface(iface) {
+    , m_interface(iface)
+    , m_event_fd_counts(event_fd_counts) {
     d.register_object(this);
 }
 
 inline Object::~Object() {
     m_display.forget_owned_by(m_id);
-    m_display.unregister_object(m_id);
+    m_display.unregister_object(m_id, m_event_fd_counts);
 }
 
 inline void Object::do_send(uint16_t opcode, const MsgBuf& buf) {
@@ -340,6 +375,7 @@ inline void Display::handle_display_event(uint16_t opcode, std::span<const std::
         case 1: { // wl_display::delete_id - ID safe to reuse
             uint32_t id = wire::read<uint32_t>(s);
             m_objects.erase(id);
+            m_zombies.erase(id);
             m_free_ids.push_back(id);
             break;
         }

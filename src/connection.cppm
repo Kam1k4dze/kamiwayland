@@ -111,6 +111,13 @@ public:
 
     [[nodiscard]] std::expected<void, std::string> send(uint32_t obj_id, uint16_t opcode, std::span<const std::byte> payload,
                                                         std::span<const int> fds = {}) {
+        // Matches libwayland-client/-server's own fixed limit (WL_MAX_MESSAGE_SIZE),
+        // not the 16-bit length field's raw 0xFFFF capacity - a real compositor
+        // kills the connection past this regardless of its own buffer size.
+        constexpr std::size_t max_msg_size = 4096u;
+        if (payload.size() + 8 > max_msg_size)
+            return std::unexpected(std::format("message too large: {} bytes (max {})", payload.size() + 8, max_msg_size));
+
         std::array<uint32_t, 2> header{obj_id, (static_cast<uint32_t>(payload.size() + 8) << 16) | opcode};
 
         std::array<iovec, 2> iov{};
@@ -118,24 +125,54 @@ public:
         iov[0].iov_len = 8;
         iov[1].iov_base = const_cast<std::byte*>(payload.data());
         iov[1].iov_len = payload.size();
-
-        msghdr msg{};
-        msg.msg_iov = iov.data();
-        msg.msg_iovlen = payload.empty() ? 1 : 2;
+        std::size_t iov_start = 0;
+        std::size_t iov_count = payload.empty() ? 1 : 2;
 
         std::vector<std::byte> cmsg_buf;
-        if (!fds.empty()) {
-            cmsg_buf.resize(CMSG_SPACE(fds.size() * sizeof(int)));
-            msg.msg_control = cmsg_buf.data();
-            msg.msg_controllen = cmsg_buf.size();
-            auto* cmsg = CMSG_FIRSTHDR(&msg);
-            cmsg->cmsg_level = SOL_SOCKET;
-            cmsg->cmsg_type = SCM_RIGHTS;
-            cmsg->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
-            std::memcpy(CMSG_DATA(cmsg), fds.data(), fds.size() * sizeof(int));
-        }
+        // A stream socket only barriers ancillary data against whatever bytes a
+        // single sendmsg() call actually accepts, so the fds travel with the
+        // first call that transmits anything and must not be attached again on
+        // a retry for the remainder.
+        bool attach_fds = !fds.empty();
 
-        if (::sendmsg(m_fd, &msg, MSG_NOSIGNAL) < 0) return std::unexpected(std::format("sendmsg: {}", ::strerror(errno)));
+        while (iov_start < iov_count) {
+            msghdr msg{};
+            msg.msg_iov = iov.data() + iov_start;
+            msg.msg_iovlen = iov_count - iov_start;
+
+            if (attach_fds) {
+                cmsg_buf.resize(CMSG_SPACE(fds.size() * sizeof(int)));
+                msg.msg_control = cmsg_buf.data();
+                msg.msg_controllen = cmsg_buf.size();
+                auto* cmsg = CMSG_FIRSTHDR(&msg);
+                cmsg->cmsg_level = SOL_SOCKET;
+                cmsg->cmsg_type = SCM_RIGHTS;
+                cmsg->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
+                std::memcpy(CMSG_DATA(cmsg), fds.data(), fds.size() * sizeof(int));
+            }
+
+            const ssize_t n = ::sendmsg(m_fd, &msg, MSG_NOSIGNAL);
+            if (n < 0) {
+                // Per sendmsg(2), EINTR before any data was transmitted - nothing to
+                // advance, and the fds (if any) never left, so retry as-is.
+                if (errno == EINTR) continue;
+                return std::unexpected(std::format("sendmsg: {}", ::strerror(errno)));
+            }
+            attach_fds = false;
+
+            auto remaining = static_cast<std::size_t>(n);
+            while (remaining > 0 && iov_start < iov_count) {
+                iovec& e = iov[iov_start];
+                if (remaining < e.iov_len) {
+                    e.iov_base = static_cast<char*>(e.iov_base) + remaining;
+                    e.iov_len -= remaining;
+                    remaining = 0;
+                } else {
+                    remaining -= e.iov_len;
+                    ++iov_start;
+                }
+            }
+        }
 
         return {};
     }
@@ -219,6 +256,13 @@ private:
         const ssize_t n = ::recvmsg(m_fd, &hdr, 0);
         if (n < 0) return std::unexpected(std::format("recvmsg: {}", ::strerror(errno)));
         if (n == 0) return std::unexpected("connection closed by compositor");
+
+        // Per unix(7): a too-small control buffer truncates the SCM_RIGHTS fd list
+        // and sets MSG_CTRUNC. Silently continuing would desync take_fd() from the
+        // byte stream's own idea of which fds arrived with which message, handing
+        // out wrong fds to later events - fatal for this connection.
+        if (hdr.msg_flags & MSG_CTRUNC)
+            return std::unexpected("recvmsg: ancillary data (file descriptors) truncated, control buffer too small");
 
         m_recv_buf.append_range(std::span{reinterpret_cast<const std::byte*>(buf.data()), static_cast<size_t>(n)});
 
