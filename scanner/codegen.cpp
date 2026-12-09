@@ -455,6 +455,47 @@ static std::string emit_dispatch(const kscanner::Interface& iface, const std::st
                        cases);
 }
 
+// Wire signatures let diagnostics inspect a message without dispatching callbacks
+// or consuming descriptors. An untyped new_id carries its interface and version.
+static std::string trace_table(std::string_view name, const std::vector<kscanner::Message>& messages) {
+    std::string out = std::format("        static constexpr std::array<TraceMessage, {}> {}{{{{", messages.size(), name);
+    for (const auto& msg : messages) {
+        std::string signature;
+        for (const auto& arg : msg.args) {
+            switch (arg.type) {
+                case int32:
+                    signature += 'i';
+                    break;
+                case uint32:
+                    signature += 'u';
+                    break;
+                case fixed:
+                    signature += 'f';
+                    break;
+                case string:
+                    signature += 's';
+                    break;
+                case object:
+                    signature += 'o';
+                    break;
+                case new_id:
+                    signature += arg.interface.empty() ? "sun" : "n";
+                    break;
+                case array:
+                    signature += 'a';
+                    break;
+                case fd:
+                    signature += 'h';
+                    break;
+                default:
+                    std::abort();
+            }
+        }
+        out += std::format("{{\"{}\", \"{}\"}},", msg.name, signature);
+    }
+    return out + "}};\n";
+}
+
 static std::string emit_interface(const kscanner::Interface& iface, const std::string& pfx, const kscanner::Protocol& proto) {
     const std::string cname = class_name(iface.name, pfx);
 
@@ -586,6 +627,11 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
     if (!iface.events.empty()) out += "\n";
 
     out += emit_dispatch(iface, pfx, proto);
+    out += "private:\n    TraceMessage trace_message(bool outgoing, uint16_t opcode) const noexcept override {\n";
+    out += trace_table("requests", iface.requests);
+    out += trace_table("events", iface.events);
+    out += "        const auto table = outgoing ? std::span<const TraceMessage>(requests) : std::span<const TraceMessage>(events);\n"
+           "        return opcode < table.size() ? table[opcode] : TraceMessage{};\n    }\n";
     out += "};\n\n";
     return out;
 }

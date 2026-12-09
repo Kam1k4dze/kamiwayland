@@ -246,6 +246,8 @@ private:
             ::close(fd);
     }
 
+    std::span<const int> pending_fds() const noexcept { return std::span(m_fd_queue).subspan(m_fd_head); }
+
     void shutdown() noexcept { ::shutdown(m_fd, SHUT_RDWR); }
 
     std::expected<void, std::string> read_available() { return recv_some(MSG_DONTWAIT); }

@@ -187,6 +187,13 @@ Each interface carries the events it declares, so a client can check its own cov
 static_assert(wl::Pointer::event_names.size() == 11);
 ```
 
+**Protocol tracing**
+
+Run the client with `WAYLAND_DEBUG=client` or `WAYLAND_DEBUG=1` to print requests
+and events to stderr. Comma-separated tokens are accepted. Each line shows the
+timestamp, receiver, message name, and arguments. The arrow marks outgoing requests.
+Arrays show their byte length and file descriptors show their number.
+
 **Errors:**
 
 A failed transport read or write ends the display connection. The socket wakes a polling

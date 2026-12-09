@@ -7,6 +7,20 @@ using std::uint16_t;
 using std::uint32_t;
 using std::uint8_t;
 
+namespace kamiwayland {
+
+bool client_trace_enabled() {
+    const char* env = std::getenv("WAYLAND_DEBUG");
+    if (!env) return false;
+    for (auto part : std::string_view(env) | std::views::split(',')) {
+        const std::string_view token(part);
+        if (token == "1" || token == "client") return true;
+    }
+    return false;
+}
+
+} // namespace kamiwayland
+
 export namespace kamiwayland {
 
 class Display;
@@ -121,6 +135,11 @@ public:
     [[nodiscard]] bool destroyed() const noexcept { return m_destroyed; }
 
 protected:
+    struct TraceMessage {
+        std::string_view name, signature;
+    };
+    virtual TraceMessage trace_message(bool, uint16_t) const noexcept { return {}; }
+
     // Generated requests check the version before writing the opcode.
     void version_check(uint32_t required, std::string_view request) const noexcept {
         if (m_version < required) {
@@ -153,6 +172,7 @@ protected:
     bool                     m_destroyed = false;
 
 private:
+    friend class Display;
     void     do_send(uint16_t opcode, const MsgBuf& buf);
     uint32_t do_alloc_id();
     void     do_own(std::unique_ptr<Object> obj);
@@ -204,6 +224,7 @@ public:
         auto msg = m_conn.recv_one();
         if (!msg) return transport_failure(std::move(msg.error()));
 
+        if (m_trace) trace(false, msg->obj_id, msg->opcode, msg->payload, m_conn.pending_fds());
         // fds are consumed lazily via take_fd() during dispatch (FIFO across messages)
         if (msg->obj_id == 1) {
             handle_display_event(msg->opcode, msg->payload);
@@ -269,6 +290,8 @@ public:
         if (m_error) return;
         if (auto r = m_conn.send(obj_id, opcode, payload, fds); !r)
             transport_failure(std::format("request on object {} (opcode {}): {}", obj_id, opcode, r.error()));
+        else if (m_trace)
+            trace(true, obj_id, opcode, payload, fds);
     }
 
     void report_unknown_opcode(std::string_view interface, uint32_t id, uint16_t opcode) {
@@ -287,8 +310,10 @@ private:
         return std::unexpected(*m_error);
     }
 
+    void trace(bool outgoing, uint32_t id, uint16_t opcode, std::span<const std::byte> payload, std::span<const int> fds) const;
     void handle_display_event(uint16_t opcode, std::span<const std::byte> payload);
 
+    const bool                       m_trace = client_trace_enabled();
     Connection                       m_conn;
     std::optional<std::string>       m_error;
     std::flat_map<uint32_t, Object*> m_objects;
@@ -322,6 +347,9 @@ struct SyncCallback final : Object {
     static constexpr std::string_view interface_name = "wl_callback";
     static constexpr uint32_t         interface_version = 1;
     bool                              done = false;
+    TraceMessage                      trace_message(bool outgoing, uint16_t opcode) const noexcept override {
+        return !outgoing && opcode == 0 ? TraceMessage{"done", "u"} : TraceMessage{};
+    }
     SyncCallback(Display& d, uint32_t id, uint32_t ver) : Object(d, id, ver, interface_name) {}
     void dispatch(uint16_t opcode, std::span<const std::byte>) override {
         if (opcode == 0) {
@@ -362,6 +390,90 @@ inline std::expected<void, std::string> Display::roundtrip() {
     while (!cb->done)
         if (auto r = dispatch_once(); !r) return r;
     return {};
+}
+
+inline void Display::trace(bool outgoing, uint32_t id, uint16_t opcode, std::span<const std::byte> payload,
+                           std::span<const int> fds) const {
+    Object::TraceMessage message{};
+    std::string_view     iface = "discarded";
+    if (id == 1) {
+        iface = "wl_display";
+        static constexpr Object::TraceMessage requests[] = {{"sync", "n"}, {"get_registry", "n"}};
+        static constexpr Object::TraceMessage events[] = {{"error", "ous"}, {"delete_id", "u"}};
+        const auto                            table = outgoing ? std::span(requests) : std::span(events);
+        if (opcode < table.size()) message = table[opcode];
+    } else if (auto it = m_objects.find(id); it != m_objects.end()) {
+        iface = it->second->interface();
+        message = it->second->trace_message(outgoing, opcode);
+    }
+
+    auto        time = std::chrono::floor<std::chrono::microseconds>(std::chrono::system_clock::now());
+    std::string line = std::format("[{:%T}] {}{}#{}.", time, outgoing ? " -> " : "", iface, id);
+    if (message.name.empty()) {
+        std::println(std::cerr, "{}[opcode {}] ({} bytes)", line, opcode, payload.size());
+        return;
+    }
+    line += message.name;
+    line += '(';
+    wire::SpanReader reader(payload);
+    auto             append = std::back_inserter(line);
+    bool             first = true;
+    for (char type : message.signature) {
+        if (!std::exchange(first, false)) line += ", ";
+        switch (type) {
+            case 'u':
+                std::format_to(append, "{}", wire::read<uint32_t>(reader));
+                break;
+            case 'i':
+                std::format_to(append, "{}", wire::read<std::int32_t>(reader));
+                break;
+            case 'f':
+                std::format_to(append, "{}", wire::read<Fixed>(reader).as_double());
+                break;
+            case 's': {
+                auto value = wire::read<std::optional<std::string>>(reader);
+                if (value)
+                    std::format_to(append, "{:?}", *value);
+                else
+                    line += "nil";
+                break;
+            }
+            case 'o':
+            case 'n': {
+                auto ref = wire::read<uint32_t>(reader);
+                if (type == 'n') line += "new id ";
+                if (ref == 0)
+                    line += "nil";
+                else if (ref == 1)
+                    line += "wl_display#1";
+                else if (auto it = m_objects.find(ref); it != m_objects.end())
+                    std::format_to(append, "{}#{}", it->second->interface(), ref);
+                else
+                    std::format_to(append, "#{}", ref);
+                break;
+            }
+            case 'a': {
+                auto size = wire::read<uint32_t>(reader);
+                std::format_to(append, "array[{}]", size);
+                reader.skip(size);
+                reader.skip((4u - (size & 3u)) & 3u);
+                break;
+            }
+            case 'h':
+                if (fds.empty())
+                    reader.invalidate();
+                else {
+                    std::format_to(append, "fd {}", fds.front());
+                    fds = fds.subspan(1);
+                }
+                break;
+        }
+        if (!reader.ok()) {
+            line += " [invalid argument]";
+            break;
+        }
+    }
+    std::println(std::cerr, "{})", line);
 }
 
 inline void Display::handle_display_event(uint16_t opcode, std::span<const std::byte> payload) {
