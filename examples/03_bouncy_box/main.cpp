@@ -226,8 +226,7 @@ static void on_frame(App& app, uint32_t ms) {
 
     auto& slot = app.slots[app.back];
     if (slot.busy) {
-        // Both slots held by the compositor - shouldn't happen at normal frame rates.
-        // Keep the callback chain alive with a no-damage commit and wait.
+        // The compositor still holds this buffer. Request another frame to retry drawing.
         request_frame(app);
         app.surface->commit();
         return;

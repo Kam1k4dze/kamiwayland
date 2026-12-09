@@ -19,7 +19,7 @@ int main() {
         std::println("{:4}  {}  v{}", name, iface, ver);
     };
 
-    // flush pending requests and block until the server finishes - triggers on_global for each advertised global
+    // Dispatch the initial registry announcements before exiting.
     if (auto r = display.roundtrip(); !r) {
         std::print(std::cerr, "error: {}\n", r.error());
         return 1;

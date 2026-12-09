@@ -214,12 +214,50 @@ static std::vector<size_t> topo_sort(const kscanner::Protocol& proto) {
     return order;
 }
 
+static std::string comment(std::string_view prose, std::string_view prefix) {
+    std::string out;
+    while (!prose.empty()) {
+        const auto end = prose.find_first_of("\r\n");
+        const auto line = prose.substr(0, end);
+        prose.remove_prefix(line.size());
+        if (prose.starts_with("\r")) prose.remove_prefix(1);
+        if (prose.starts_with("\n")) prose.remove_prefix(1);
+        out += prefix;
+        if (!line.empty()) {
+            out += ' ';
+            out += line;
+            // A backslash before a newline splices the next source line into this comment.
+            const auto last = line.find_last_not_of(" \t\r\v\f");
+            if (last != line.npos && line[last] == '\\') out += " <!-- -->";
+        }
+        out += '\n';
+    }
+    return out;
+}
+
+static std::string message_comment(const kscanner::Message& msg, std::string_view prefix) {
+    auto prose = msg.documentation;
+    bool first = true;
+    for (const auto& arg : msg.args) {
+        if (arg.documentation.empty()) continue;
+        if (first) {
+            if (!prose.empty()) prose += "\n\n";
+            prose += "Protocol arguments\n";
+            first = false;
+        }
+        prose += std::format("\n- `{}` — {}", arg.name, arg.documentation);
+    }
+    return comment(prose, prefix);
+}
+
 static std::string emit_enum(const kscanner::Enum& en, const kscanner::Interface& iface, const std::string& pfx) {
     std::string full = class_name(iface.name, pfx) + to_pascal(en.name);
-    std::string out;
+    auto        out = comment(en.documentation, "///");
     out += std::format("enum class {} : uint32_t {{\n", full);
-    for (const auto& e : en.entries)
+    for (const auto& e : en.entries) {
+        out += comment(e.documentation, "    ///");
         out += std::format("    {} = {},\n", sanitize(e.name), e.value);
+    }
     out += "};\n";
     if (en.bitfield) {
         out += std::format("constexpr {0} operator|({0} a, {0} b) noexcept {{\n"
@@ -279,7 +317,7 @@ static std::string emit_one_shot_factory(const kscanner::Message& req, const ksc
     const std::string handler = std::format("std::function<void({})>", cb_types);
     params += (params.empty() ? "" : ", ") + handler + " on_" + ev.name;
 
-    std::string out;
+    std::string out = "    /// @note Retiring or destroying this proxy cancels its pending completion handler.\n";
     out += std::format("    void {}({}) {{\n", sanitize(req.name), params);
     if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out += std::format("        auto obj = alloc_object<{}>(m_version);\n", cls);
@@ -311,6 +349,7 @@ static std::string emit_factory(const kscanner::Message& req, size_t nid, const 
         send_args += (send_args.empty() ? "" : ", ") + se;
     }
     std::string out;
+    if (req.is_destructor) out += "    /// @note This request retires the sender. The caller owns the returned proxy.\n";
     out += std::format("    [[nodiscard]] std::unique_ptr<{}> {}({}) {{\n", ret, sanitize(req.name), params);
     if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out += std::format("        auto obj = alloc_object<{}>(m_version);\n", ret);
@@ -555,7 +594,9 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
         fd_counts.push_back(n);
     }
 
-    std::string out;
+    auto out = comment(iface.documentation, "///");
+    if (iface.name == "wl_data_offer")
+        out += "/// @note Each offer retains every advertised MIME string until the proxy is destroyed, even without an offer handler.\n";
     out += std::format("class {} final : public kamiwayland::Object {{\npublic:\n", cname);
     out += std::format("    static constexpr std::string_view interface_name    = \"{}\";\n", iface.name);
     out += std::format("    static constexpr uint32_t         interface_version = {};\n", iface.version);
@@ -616,10 +657,10 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
         out += std::format("    static constexpr std::array<std::string_view, {}> event_names{{{}}};\n\n", iface.events.size(), names);
     }
 
-    // error_name(): code -> the name the XML gave it.
     for (const auto& en : iface.enums) {
         if (en.name != "error") continue;
-        out += "    [[nodiscard]] std::string_view error_name(uint32_t code) const noexcept override {\n";
+        out += "    /// Returns the protocol error name for diagnostics, or an empty view for an unknown code.\n"
+               "    [[nodiscard]] std::string_view error_name(uint32_t code) const noexcept override {\n";
         out += "        switch (code) {\n";
         for (const auto& e : en.entries)
             out += std::format("        case {}: return \"{}\";\n", e.value, e.name);
@@ -629,6 +670,7 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
 
     for (const auto& req : iface.requests) {
         if (&req == cleanup && req.name == "destroy") continue;
+        out += message_comment(req, "    ///");
         int nid = -1;
         for (int i = 0; i < static_cast<int>(req.args.size()); ++i)
             if (req.args[i].type == new_id) {
@@ -645,6 +687,8 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
 
     if (cleanup) {
         const auto call = cleanup->name == "release" ? "release()" : request_send(*cleanup, "");
+        if (cleanup->name == "destroy") out += message_comment(*cleanup, "    ///");
+        out += "    /// @note Retires this proxy and sends the cleanup request when the negotiated version supports it.\n";
         out += "    void destroy() {\n        if (destroyed()) return;\n";
         if (cleanup->since > 1) out += std::format("        if (m_version < {}) {{ retire(); return; }}\n", cleanup->since);
         out += std::format("        {};\n    }}\n    ~{}() override {{ destroy(); }}\n\n", call, cname);
@@ -652,20 +696,26 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
 
     if (iface.name == "wl_registry")
         out += std::format(
+            "    /// Borrows announcements in arrival order. The registry updates this view before invoking its handlers.\n"
+            "    /// Reacquire after a global or global_remove event.\n"
             "    [[nodiscard]] std::span<const kamiwayland::GlobalAnnouncement<{}>> globals() const noexcept {{ return m_globals; }}\n\n",
             cname);
 
     std::string event_state;
     for (const auto& ev : iface.events) {
         if (iface.name == "wl_data_offer" && ev.name == "offer") {
-            out += "    [[nodiscard]] std::span<const std::string> mime_types() const noexcept { return m_mime_types; }\n";
+            out += "    /// Borrows the advertised strings in arrival order. Reacquire after the next offer event.\n"
+                   "    [[nodiscard]] std::span<const std::string> mime_types() const noexcept { return m_mime_types; }\n";
             event_state += "    std::vector<std::string> m_mime_types;\n";
         }
         if (is_selected_action(iface, ev)) {
             const auto type = ev_cb_type(ev.args.front(), iface, types);
-            out += std::format("    [[nodiscard]] {} selected_action() const noexcept {{ return m_selected_action; }}\n", type);
+            out += std::format("    /// Latest compositor-selected action, initially none. Updated before the action handler runs.\n"
+                               "    [[nodiscard]] {} selected_action() const noexcept {{ return m_selected_action; }}\n",
+                               type);
             event_state += std::format("    {} m_selected_action{{}};\n", type);
         }
+        out += message_comment(ev, "    ///");
         if (iface.name == "wl_registry" && ev.name == "global") {
             out += std::format("    kamiwayland::GlobalEventHandler<{}> on_global;\n", cname);
             continue;
@@ -722,8 +772,10 @@ static std::string emit_display_helpers(const kscanner::Interface& display_iface
                 break;
             }
         if (nid < 0) continue;
+        out += message_comment(req, "///");
         const auto& target = types.lookup(req.args[nid].interface, display_iface);
         if (one_shot(target.definition)) {
+            out += "/// @note The display owns the pending handler until completion or display destruction.\n";
             out += emit_display_one_shot(req, target, types);
             continue;
         }
@@ -746,6 +798,7 @@ static std::string emit_module(const ProtocolModule& module, const InterfaceType
 
     std::string out;
     out += "using std::uint8_t;\nusing std::uint16_t;\nusing std::uint32_t;\nusing std::int32_t;\n\n";
+    out += comment(proto.documentation, "///");
     out += std::format("export namespace {} {{\n\n", ns);
 
     for (size_t i : sorted) {
@@ -772,7 +825,8 @@ static std::string emit_module(const ProtocolModule& module, const InterfaceType
 
     out += std::format("}} // namespace {}\n", ns);
 
-    auto header = std::format("export module {};\nimport kamiwayland;\nimport std;\n", ns);
+    auto header = comment(proto.copyright, "//");
+    header += std::format("export module {};\nimport kamiwayland;\nimport std;\n", ns);
     for (const auto& dependency : types.imports)
         header += std::format("import {};\n", dependency);
     return header + "\n" + out;

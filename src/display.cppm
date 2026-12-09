@@ -270,10 +270,8 @@ private:
 
 class Object {
 public:
-    // interface and event_fd_counts are passed, not virtual or looked up -
-    // ~Object needs both after the derived part is gone (see unregister_object).
-    // event_fd_counts[opcode] is how many 'h'-type arguments that event has;
-    // {} (the default) means none of this interface's events carry any fds.
+    // After the proxy is destroyed, the display uses event_fd_counts[opcode] to drain
+    // descriptors from in-flight events. An empty table means no event carries descriptors.
     Object(Display& display, uint32_t id, uint32_t version, std::string_view interface, std::span<const uint8_t> event_fd_counts = {});
     virtual ~Object();
 

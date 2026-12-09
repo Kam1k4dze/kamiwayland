@@ -17,17 +17,20 @@ struct Arg {
     std::string enum_ref;  // enum attribute (e.g. "format" or "output.transform")
     bool        nullable = false;
     uint32_t    since = 1;
+    std::string documentation;
 };
 
 struct Enumerant {
     std::string name;
     uint32_t    value = 0;
+    std::string documentation;
 };
 
 struct Enum {
     std::string            name;
     std::vector<Enumerant> entries;
     bool                   bitfield = false;
+    std::string            documentation;
 };
 
 struct Message {
@@ -36,6 +39,7 @@ struct Message {
     uint16_t         opcode = 0;
     uint32_t         since = 1;
     bool             is_destructor = false;
+    std::string      documentation;
 };
 
 struct Interface {
@@ -44,11 +48,14 @@ struct Interface {
     std::vector<Message> requests;
     std::vector<Message> events;
     std::vector<Enum>    enums;
+    std::string          documentation;
 };
 
 struct Protocol {
     std::string            name;
     std::vector<Interface> interfaces;
+    std::string            documentation;
+    std::string            copyright;
 };
 
 [[nodiscard]] Protocol parse(const char* xml_path);
@@ -94,6 +101,48 @@ static ArgType normalize_type(std::string_view t) {
     return ArgType::unknown;
 }
 
+// XML indentation surrounds the prose. Relative indentation inside examples is significant.
+static std::string element_text(const tinyxml2::XMLElement* el) {
+    std::string text;
+    if (!el) return text;
+    for (auto* child = el->FirstChild(); child; child = child->NextSibling())
+        if (const auto* part = child->ToText()) text += part->Value();
+
+    std::vector<std::string_view> lines;
+    auto                          margin = std::string_view::npos;
+    for (auto line : std::string_view{text} | std::views::split('\n')) {
+        auto trimmed = std::string_view{line};
+        trimmed = trimmed.substr(0, trimmed.find_last_not_of(" \t\r") + 1);
+        if (!trimmed.empty()) margin = std::min(margin, trimmed.find_first_not_of(" \t"));
+        if (!lines.empty() || !trimmed.empty()) lines.push_back(trimmed);
+    }
+    while (!lines.empty() && lines.back().empty())
+        lines.pop_back();
+    std::string result;
+    for (auto line : lines) {
+        if (!result.empty()) result += '\n';
+        if (!line.empty()) result += line.substr(margin);
+    }
+    return result;
+}
+
+static std::string documentation(const tinyxml2::XMLElement* el) {
+    std::string result;
+    if (const char* summary = el->Attribute("summary")) result = summary;
+    if (const auto* desc = el->FirstChildElement("description")) {
+        if (const char* summary = desc->Attribute("summary"); summary && result != summary) {
+            if (!result.empty()) result += "\n\n";
+            result += summary;
+        }
+        auto body = element_text(desc);
+        if (!body.empty()) {
+            if (!result.empty()) result += "\n\n";
+            result += body;
+        }
+    }
+    return result;
+}
+
 static Arg parse_arg(const tinyxml2::XMLElement* el, const char* xml_path) {
     Arg  arg;
     auto get = [&](const char* attr) -> std::string {
@@ -101,6 +150,7 @@ static Arg parse_arg(const tinyxml2::XMLElement* el, const char* xml_path) {
         return v ? v : "";
     };
     arg.name = get("name");
+    arg.documentation = documentation(el);
     require_identifier(xml_path, arg.name, false, "argument");
     arg.type = normalize_type(get("type"));
     arg.interface = get("interface");
@@ -115,6 +165,7 @@ static Arg parse_arg(const tinyxml2::XMLElement* el, const char* xml_path) {
 static Message parse_message(const tinyxml2::XMLElement* el, uint16_t opcode, const char* xml_path) {
     Message m;
     m.name = el->Attribute("name") ? el->Attribute("name") : "";
+    m.documentation = documentation(el);
     require_identifier(xml_path, m.name, false, "request/event");
     m.opcode = opcode;
     const char* type = el->Attribute("type");
@@ -140,12 +191,15 @@ Protocol parse(const char* xml_path) {
 
     Protocol proto;
     proto.name = root->Attribute("name") ? root->Attribute("name") : "";
+    proto.documentation = documentation(root);
+    proto.copyright = element_text(root->FirstChildElement("copyright"));
     require_identifier(xml_path, proto.name, false, "protocol");
 
     for (auto* iface_el = root->FirstChildElement("interface"); iface_el; iface_el = iface_el->NextSiblingElement("interface")) {
 
         Interface iface;
         iface.name = iface_el->Attribute("name") ? iface_el->Attribute("name") : "";
+        iface.documentation = documentation(iface_el);
         require_identifier(xml_path, iface.name, false, "interface");
         iface.version = iface_el->UnsignedAttribute("version");
         // Mandatory, matching wayland-scanner - a silent 0 would bake
@@ -167,6 +221,7 @@ Protocol parse(const char* xml_path) {
         for (auto* en_el = iface_el->FirstChildElement("enum"); en_el; en_el = en_el->NextSiblingElement("enum")) {
             Enum en;
             en.name = en_el->Attribute("name") ? en_el->Attribute("name") : "";
+            en.documentation = documentation(en_el);
             // Enum and entry names allow a leading digit (e.g. wl_output.transform's
             // "90") because codegen always prefixes them before emitting.
             require_identifier(xml_path, en.name, true, "enum");
@@ -175,6 +230,7 @@ Protocol parse(const char* xml_path) {
             for (auto* entry = en_el->FirstChildElement("entry"); entry; entry = entry->NextSiblingElement("entry")) {
                 Enumerant e;
                 e.name = entry->Attribute("name") ? entry->Attribute("name") : "";
+                e.documentation = documentation(entry);
                 require_identifier(xml_path, e.name, true, "enum entry");
                 const char* val = entry->Attribute("value");
                 e.value = val ? static_cast<uint32_t>(std::stoul(val, nullptr, 0)) : 0u;
