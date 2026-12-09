@@ -158,6 +158,14 @@ several seats can iterate `registry->globals()` and bind each matching announcem
 global, use `try_replace`. A failed match and withdrawal of an older binding
 both preserve the selection. Use each tracked slot with one registry.
 
+A `wl::DataOffer` retains each advertised MIME type in arrival order. Its
+`mime_types()` span can be used directly with `std::ranges::contains` or
+`std::ranges::find_first_of`. Reacquire the span after dispatching another MIME
+event. Both `DataOffer` and `DataSource` expose the compositor's most recent
+`selected_action()`, initially `none`. Dispatch updates these values before
+calling an installed event handler. Applications can query them without
+registering a handler.
+
 **Arrays:**
 
 `wl_array` is untyped on the wire, so the element type comes from the call site:

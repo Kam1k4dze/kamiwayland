@@ -429,6 +429,10 @@ static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interfac
     }
 }
 
+static bool is_selected_action(const kscanner::Interface& iface, const kscanner::Message& event) {
+    return (iface.name == "wl_data_offer" || iface.name == "wl_data_source") && event.name == "action";
+}
+
 static std::string emit_dispatch_case(const kscanner::Message& ev, const kscanner::Interface& iface, ModuleTypes& types) {
     std::string decls, objects, call_args;
     for (const auto& arg : ev.args)
@@ -442,6 +446,14 @@ static std::string emit_dispatch_case(const kscanner::Message& ev, const kscanne
         else if (ev.name == "global_remove")
             update += "            std::erase_if(m_globals, [name](const auto& g) { return g.name == name; });\n";
     }
+
+    if (iface.name == "wl_data_offer" && ev.name == "offer") {
+        // A handler can reenter dispatch or destroy the offer. Keep its argument
+        // in the dispatch frame whenever user code will observe it.
+        update += "            if (!on_offer) { m_mime_types.push_back(std::move(mime_type)); break; }\n"
+                  "            m_mime_types.push_back(mime_type);\n";
+    }
+    if (is_selected_action(iface, ev)) update += "            m_selected_action = dnd_action;\n";
 
     // A malformed length prefix latches SpanReader; deliver nothing rather than
     // call the handler with a truncated or zero-filled value.
@@ -645,7 +657,17 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
             "    [[nodiscard]] std::span<const kamiwayland::GlobalAnnouncement<{}>> globals() const noexcept {{ return m_globals; }}\n\n",
             cname);
 
+    std::string event_state;
     for (const auto& ev : iface.events) {
+        if (iface.name == "wl_data_offer" && ev.name == "offer") {
+            out += "    [[nodiscard]] std::span<const std::string> mime_types() const noexcept { return m_mime_types; }\n";
+            event_state += "    std::vector<std::string> m_mime_types;\n";
+        }
+        if (is_selected_action(iface, ev)) {
+            const auto type = ev_cb_type(ev.args.front(), iface, types);
+            out += std::format("    [[nodiscard]] {} selected_action() const noexcept {{ return m_selected_action; }}\n", type);
+            event_state += std::format("    {} m_selected_action{{}};\n", type);
+        }
         if (iface.name == "wl_registry" && ev.name == "global") {
             out += std::format("    kamiwayland::GlobalEventHandler<{}> on_global;\n", cname);
             continue;
@@ -659,6 +681,7 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
 
     out += emit_dispatch(iface, types);
     out += std::format("private:\n    const void* proxy_type() const noexcept override {{ return &proxy_tag<{}>; }}\n", cname);
+    out += event_state;
     if (iface.name == "wl_registry") out += std::format("    std::vector<kamiwayland::GlobalAnnouncement<{}>> m_globals;\n", cname);
     out += "    TraceMessage trace_message(bool outgoing, uint16_t opcode) const noexcept override {\n";
     out += trace_table("requests", iface.requests);
