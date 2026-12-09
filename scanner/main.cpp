@@ -30,8 +30,11 @@ int main(int argc, char** argv) {
 
     std::filesystem::create_directories(outdir);
 
+    std::vector<kscanner::ProtocolModule> modules;
     for (auto [path, ns] : inputs) {
-        auto proto = kscanner::parse(path.data());
-        kscanner::generate(proto, outdir, ns);
+        auto        proto = kscanner::parse(path.data());
+        std::string name(ns.empty() ? std::string_view(proto.name) : ns);
+        modules.push_back({std::move(name), std::move(proto)});
     }
+    kscanner::generate(modules, outdir);
 }

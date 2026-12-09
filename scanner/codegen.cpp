@@ -61,53 +61,95 @@ static std::string sanitize(std::string_view name) {
     return s;
 }
 
-static std::string resolve_enum(std::string_view ref, const kscanner::Interface& iface, const kscanner::Protocol& proto,
-                                const std::string& pfx) {
-    auto dot = ref.find('.');
-    if (dot == std::string_view::npos) return class_name(iface.name, pfx) + to_pascal(ref);
-    auto iface_part = std::string(ref.substr(0, dot));
-    auto enum_part = ref.substr(dot + 1);
-    for (const auto& other : proto.interfaces) {
-        auto        cn = class_name(other.name, pfx);
-        std::string cn_lower(cn.size(), '\0');
-        std::ranges::transform(cn, cn_lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        std::string stripped = other.name.starts_with(pfx) ? other.name.substr(pfx.size()) : other.name;
-        if (cn_lower == iface_part || stripped == iface_part || other.name == iface_part) return cn + to_pascal(enum_part);
-    }
-    return to_pascal(iface_part + "_" + std::string(enum_part));
-}
+struct InterfaceType {
+    std::string                module;
+    std::string                name;
+    const kscanner::Interface& definition;
+};
+using InterfaceTypes = std::map<std::string, InterfaceType, std::less<>>;
 
-static std::string ev_cb_type(const kscanner::Arg& arg, const kscanner::Interface& iface, const kscanner::Protocol& proto,
-                              const std::string& pfx) {
+struct ModuleTypes {
+    const InterfaceTypes& interfaces;
+    const std::string&    module;
+    std::set<std::string> imports;
+
+    const InterfaceType& lookup(std::string_view name, const kscanner::Interface& receiver) const {
+        auto it = interfaces.find(name);
+        if (it == interfaces.end()) {
+            std::println(std::cerr, "generate: {} references unknown interface '{}'; include its protocol XML", receiver.name, name);
+            std::exit(1);
+        }
+        return it->second;
+    }
+
+    std::string cpp_name(const InterfaceType& type) {
+        if (type.module == module) return type.name;
+        imports.insert(type.module);
+        return "::" + type.module + "::" + type.name;
+    }
+
+    std::string object_type(const kscanner::Arg& arg, const kscanner::Interface& receiver) {
+        return arg.interface.empty() ? "kamiwayland::Object" : cpp_name(lookup(arg.interface, receiver));
+    }
+
+    std::string enum_type(std::string_view ref, const kscanner::Interface& receiver) {
+        const InterfaceType* owner = &lookup(receiver.name, receiver);
+        if (const auto dot = ref.find('.'); dot != ref.npos) {
+            const auto name = ref.substr(0, dot);
+            ref.remove_prefix(dot + 1);
+            if (const auto it = interfaces.find(name); it != interfaces.end()) {
+                owner = &it->second;
+            } else {
+                // Older inputs also use a local interface name with its protocol prefix removed.
+                const auto shorthand = to_pascal(name);
+                const auto local = std::ranges::find_if(interfaces, [&](const auto& entry) {
+                    const auto& type = entry.second;
+                    return type.module == owner->module && std::ranges::equal(type.name, shorthand, [](char a, char b) {
+                               return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+                           });
+                });
+                if (local == interfaces.end()) {
+                    std::println(std::cerr, "generate: {} references unknown enum '{}.{}'; include its protocol XML", receiver.name, name,
+                                 ref);
+                    std::exit(1);
+                }
+                owner = &local->second;
+            }
+        }
+        if (std::ranges::find(owner->definition.enums, ref, &kscanner::Enum::name) == owner->definition.enums.end()) {
+            std::println(std::cerr, "generate: {} has no enum named '{}'", owner->definition.name, ref);
+            std::exit(1);
+        }
+        return cpp_name(*owner) + to_pascal(ref);
+    }
+};
+
+static std::string ev_cb_type(const kscanner::Arg& arg, const kscanner::Interface& iface, ModuleTypes& types) {
     if (arg.type == int32) {
-        if (!arg.enum_ref.empty()) return resolve_enum(arg.enum_ref, iface, proto, pfx);
+        if (!arg.enum_ref.empty()) return types.enum_type(arg.enum_ref, iface);
         return "int32_t";
     }
     if (arg.type == uint32) {
-        if (!arg.enum_ref.empty()) return resolve_enum(arg.enum_ref, iface, proto, pfx);
+        if (!arg.enum_ref.empty()) return types.enum_type(arg.enum_ref, iface);
         return "uint32_t";
     }
     if (arg.type == fixed) return "kamiwayland::Fixed";
     if (arg.type == string) return arg.nullable ? "std::optional<std::string_view>" : "std::string_view";
-    if (arg.type == object) return "uint32_t";
+    if (arg.type == object && !arg.interface.empty()) return types.object_type(arg, iface) + "*";
     if (arg.type == fd) return "kamiwayland::OwnedFd";
     if (arg.type == array) return "kamiwayland::Array";
-    if (arg.type == new_id) {
-        bool is_local = !arg.interface.empty() && arg.interface.starts_with(pfx);
-        return is_local ? std::format("std::unique_ptr<{}>", class_name(arg.interface, pfx)) : "uint32_t";
-    }
+    if (arg.type == new_id && !arg.interface.empty()) return std::format("std::unique_ptr<{}>", types.object_type(arg, iface));
     return "uint32_t";
 }
 
-static std::pair<std::string, std::string> req_arg_cxx(const kscanner::Arg& arg, const std::string& pfx, const kscanner::Interface& iface,
-                                                       const kscanner::Protocol& proto) {
+static std::pair<std::string, std::string> req_arg_cxx(const kscanner::Arg& arg, const kscanner::Interface& iface, ModuleTypes& types) {
     std::string nm = sanitize(arg.name);
     if (arg.type == int32) {
-        if (!arg.enum_ref.empty()) return {resolve_enum(arg.enum_ref, iface, proto, pfx), nm};
+        if (!arg.enum_ref.empty()) return {types.enum_type(arg.enum_ref, iface), nm};
         return {"int32_t", nm};
     }
     if (arg.type == uint32) {
-        if (!arg.enum_ref.empty()) return {resolve_enum(arg.enum_ref, iface, proto, pfx), nm};
+        if (!arg.enum_ref.empty()) return {types.enum_type(arg.enum_ref, iface), nm};
         return {"uint32_t", nm};
     }
     if (arg.type == fixed) return {"kamiwayland::Fixed", nm};
@@ -115,8 +157,7 @@ static std::pair<std::string, std::string> req_arg_cxx(const kscanner::Arg& arg,
     if (arg.type == fd) return {"int", std::format("kamiwayland::Fd{{{}}}", nm)};
     if (arg.type == array) return {"kamiwayland::Array", nm};
     if (arg.type == object) {
-        bool        is_local = !arg.interface.empty() && arg.interface.starts_with(pfx);
-        std::string cn = is_local ? class_name(arg.interface, pfx) : "kamiwayland::Object";
+        std::string cn = types.object_type(arg, iface);
         return {arg.nullable ? cn + "*" : cn + "&", nm};
     }
     return {"uint32_t", nm};
@@ -199,24 +240,18 @@ static std::string emit_enum(const kscanner::Enum& en, const kscanner::Interface
     return out;
 }
 
-static const kscanner::Interface* one_shot(const std::string& name, const kscanner::Protocol& proto) {
-    for (const auto& i : proto.interfaces) {
-        if (i.name != name) continue;
-        const bool shape = i.requests.empty() && i.events.size() == 1 && i.events[0].is_destructor;
-        return shape ? &i : nullptr;
-    }
-    return nullptr;
+static bool one_shot(const kscanner::Interface& iface) {
+    return iface.requests.empty() && iface.events.size() == 1 && iface.events.front().is_destructor;
 }
 
 // Shared by the member-function and free-function one-shot factories below.
 struct CbSig {
     std::string types, params, fwd;
 };
-static CbSig event_cb_sig(const kscanner::Message& ev, const kscanner::Interface& target, const kscanner::Protocol& proto,
-                          const std::string& pfx) {
+static CbSig event_cb_sig(const kscanner::Message& ev, const kscanner::Interface& target, ModuleTypes& types) {
     CbSig sig;
     for (const auto& a : ev.args) {
-        const std::string t = ev_cb_type(a, target, proto, pfx);
+        const std::string t = ev_cb_type(a, target, types);
         sig.types += (sig.types.empty() ? "" : ", ") + t;
         sig.params += (sig.params.empty() ? "" : ", ") + t + " " + sanitize(a.name);
         sig.fwd += (sig.fwd.empty() ? "" : ", ") + std::format("std::move({})", sanitize(a.name));
@@ -224,11 +259,11 @@ static CbSig event_cb_sig(const kscanner::Message& ev, const kscanner::Interface
     return sig;
 }
 
-static std::string emit_one_shot_factory(const kscanner::Message& req, size_t nid, const std::string& pfx, const kscanner::Interface& iface,
-                                         const kscanner::Protocol& proto, const kscanner::Interface& target) {
-    const std::string  cls = class_name(req.args[nid].interface, pfx);
-    const auto&        ev = target.events[0];
-    const CbSig        sig = event_cb_sig(ev, target, proto, pfx);
+static std::string emit_one_shot_factory(const kscanner::Message& req, const kscanner::Interface& iface, const InterfaceType& target,
+                                         ModuleTypes& types) {
+    const std::string  cls = types.cpp_name(target);
+    const auto&        ev = target.definition.events[0];
+    const CbSig        sig = event_cb_sig(ev, target.definition, types);
     const std::string &cb_types = sig.types, &cb_params = sig.params, &cb_fwd = sig.fwd;
 
     std::string params, send_args;
@@ -237,7 +272,7 @@ static std::string emit_one_shot_factory(const kscanner::Message& req, size_t ni
             send_args += (send_args.empty() ? "" : ", ") + std::string("obj->id()");
             continue;
         }
-        auto [pt, se] = req_arg_cxx(arg, pfx, iface, proto);
+        auto [pt, se] = req_arg_cxx(arg, iface, types);
         params += (params.empty() ? "" : ", ") + pt + " " + sanitize(arg.name);
         send_args += (send_args.empty() ? "" : ", ") + se;
     }
@@ -245,7 +280,7 @@ static std::string emit_one_shot_factory(const kscanner::Message& req, size_t ni
     params += (params.empty() ? "" : ", ") + handler + " on_" + ev.name;
 
     std::string out;
-    out += std::format("    void {}({}) {{\n", req.name, params);
+    out += std::format("    void {}({}) {{\n", sanitize(req.name), params);
     if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out += std::format("        auto obj = alloc_object<{}>(m_version);\n", cls);
     out += std::format("        obj->on_{} = [cb = std::move(on_{})]({}&{}{}) {{\n", ev.name, ev.name, cls, cb_params.empty() ? "" : ", ",
@@ -256,23 +291,22 @@ static std::string emit_one_shot_factory(const kscanner::Message& req, size_t ni
     return out;
 }
 
-static std::string emit_factory(const kscanner::Message& req, size_t nid, const std::string& pfx, const kscanner::Interface& iface,
-                                const kscanner::Protocol& proto) {
-    if (const kscanner::Interface* t = one_shot(req.args[nid].interface, proto))
-        return emit_one_shot_factory(req, nid, pfx, iface, proto, *t);
-    const std::string ret = class_name(req.args[nid].interface, pfx);
+static std::string emit_factory(const kscanner::Message& req, size_t nid, const kscanner::Interface& iface, ModuleTypes& types) {
+    const auto& target = types.lookup(req.args[nid].interface, iface);
+    if (one_shot(target.definition)) return emit_one_shot_factory(req, iface, target, types);
+    const std::string ret = types.cpp_name(target);
     std::string       params, send_args;
     for (const auto& arg : req.args) {
         if (arg.type == new_id) {
             send_args += (send_args.empty() ? "" : ", ") + std::string("obj->id()");
             continue;
         }
-        auto [pt, se] = req_arg_cxx(arg, pfx, iface, proto);
+        auto [pt, se] = req_arg_cxx(arg, iface, types);
         params += (params.empty() ? "" : ", ") + pt + " " + sanitize(arg.name);
         send_args += (send_args.empty() ? "" : ", ") + se;
     }
     std::string out;
-    out += std::format("    [[nodiscard]] std::unique_ptr<{}> {}({}) {{\n", ret, req.name, params);
+    out += std::format("    [[nodiscard]] std::unique_ptr<{}> {}({}) {{\n", ret, sanitize(req.name), params);
     if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out += std::format("        auto obj = alloc_object<{}>(m_version);\n", ret);
     out += std::format("        send({}{});\n", req.opcode, send_args.empty() ? "" : ", " + send_args);
@@ -280,15 +314,14 @@ static std::string emit_factory(const kscanner::Message& req, size_t nid, const 
     return out;
 }
 
-static std::string emit_template_bind(const kscanner::Message& req, const std::string& pfx, const kscanner::Interface& iface,
-                                      const kscanner::Protocol& proto) {
+static std::string emit_template_bind(const kscanner::Message& req, const kscanner::Interface& iface, ModuleTypes& types) {
     std::string params, send_args;
     for (const auto& arg : req.args) {
         if (arg.type == new_id) {
             send_args += (send_args.empty() ? "" : ", ") + std::string("T::interface_name, ver, obj->id()");
             continue;
         }
-        auto [pt, se] = req_arg_cxx(arg, pfx, iface, proto);
+        auto [pt, se] = req_arg_cxx(arg, iface, types);
         params += (params.empty() ? "" : ", ") + pt + " " + sanitize(arg.name);
         send_args += (send_args.empty() ? "" : ", ") + se;
     }
@@ -296,7 +329,7 @@ static std::string emit_template_bind(const kscanner::Message& req, const std::s
     std::string out;
     // bind<T>: caps version at the negotiated interface version
     out += "    template<kamiwayland::WaylandInterface T>\n";
-    out += std::format("    [[nodiscard]] std::unique_ptr<T> {}({}) {{\n", req.name, params);
+    out += std::format("    [[nodiscard]] std::unique_ptr<T> {}({}) {{\n", sanitize(req.name), params);
     if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out += "        const uint32_t ver = std::min(version, T::interface_version);\n";
     out += "        auto obj = alloc_object<T>(ver);\n";
@@ -322,25 +355,24 @@ static std::string emit_template_bind(const kscanner::Message& req, const std::s
            "                         T::interface_name, version, min_version);\n";
     out += "            return false;\n";
     out += "        }\n";
-    out += std::format("        target = {}<T>({});\n", req.name, fwd);
+    out += std::format("        target = {}<T>({});\n", sanitize(req.name), fwd);
     out += "        return true;\n    }\n\n";
     return out;
 }
 
-static std::string emit_regular_request(const kscanner::Message& req, const std::string& pfx, const kscanner::Interface& iface,
-                                        const kscanner::Protocol& proto) {
+static std::string emit_regular_request(const kscanner::Message& req, const kscanner::Interface& iface, ModuleTypes& types) {
     std::string params, send_args;
     for (const auto& arg : req.args) {
-        auto [pt, se] = req_arg_cxx(arg, pfx, iface, proto);
+        auto [pt, se] = req_arg_cxx(arg, iface, types);
         params += (params.empty() ? "" : ", ") + pt + " " + sanitize(arg.name);
         send_args += (send_args.empty() ? "" : ", ") + se;
     }
     if (req.since <= 1) {
-        if (send_args.empty()) return std::format("    void {}() {{ send({}); }}\n\n", req.name, req.opcode);
-        return std::format("    void {}({}) {{ send({}, {}); }}\n\n", req.name, params, req.opcode, send_args);
+        if (send_args.empty()) return std::format("    void {}() {{ send({}); }}\n\n", sanitize(req.name), req.opcode);
+        return std::format("    void {}({}) {{ send({}, {}); }}\n\n", sanitize(req.name), params, req.opcode, send_args);
     }
     std::string out;
-    out += std::format("    void {}({}) {{\n", req.name, params);
+    out += std::format("    void {}({}) {{\n", sanitize(req.name), params);
     out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out +=
         send_args.empty() ? std::format("        send({});\n", req.opcode) : std::format("        send({}, {});\n", req.opcode, send_args);
@@ -348,8 +380,8 @@ static std::string emit_regular_request(const kscanner::Message& req, const std:
     return out;
 }
 
-static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interface& iface, const std::string& pfx,
-                              const kscanner::Protocol& proto, std::string& decls, std::string& call_args) {
+static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interface& iface, std::string& decls, std::string& objects,
+                              std::string& call_args, ModuleTypes& types) {
     std::string vn = sanitize(arg.name);
 
     if (arg.type == fd) {
@@ -357,6 +389,10 @@ static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interfac
         decls += std::format("            kamiwayland::OwnedFd {0}{{m_display.take_fd()}};\n", vn);
         decls += std::format("            if (!{0}) s.invalidate();\n", vn);
         call_args += std::format(", std::move({})", vn);
+    } else if (arg.type == object && !arg.interface.empty()) {
+        decls += std::format("            auto* {} = m_display.read_event_object<{}>(s, {});\n", vn, types.object_type(arg, iface),
+                             arg.nullable);
+        call_args += ", " + vn;
     } else if (arg.type == array) {
         decls += std::format("            auto {0}_len = read<uint32_t>(s);\n", vn);
         decls += std::format("            std::vector<std::byte> {0};\n", vn);
@@ -366,10 +402,12 @@ static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interfac
         decls += std::format("                s.skip((4u - ({0}_len & 3u)) & 3u);\n", vn);
         decls += "            }\n";
         call_args += std::format(", kamiwayland::Array(std::span<const std::byte>({}))", vn);
-    } else if (arg.type == new_id && !arg.interface.empty() && arg.interface.starts_with(pfx)) {
-        std::string rc = class_name(arg.interface, pfx);
+    } else if (arg.type == new_id && !arg.interface.empty()) {
+        std::string rc = types.object_type(arg, iface);
         decls += std::format("            auto {0}_id = read<uint32_t>(s);\n", vn);
-        decls += std::format("            auto {0} = std::make_unique<{1}>(m_display, {0}_id, m_version);\n", vn, rc);
+        objects += std::format("            auto {0} = m_display.create_event_object<{1}>({0}_id, m_version);\n"
+                               "            if (!{0}) break;\n",
+                               vn, rc);
         call_args += std::format(", std::move({})", vn);
     } else if (arg.type == string) {
         if (arg.nullable) {
@@ -379,19 +417,10 @@ static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interfac
             decls += std::format("            auto {} = read<std::string>(s);\n", vn);
             call_args += ", " + vn;
         }
-    } else if (arg.type == int32) {
-        if (!arg.enum_ref.empty()) {
-            decls += std::format("            auto {} = static_cast<{}>(read<int32_t>(s));\n", vn,
-                                 resolve_enum(arg.enum_ref, iface, proto, pfx));
-        } else {
-            decls += std::format("            auto {} = read<int32_t>(s);\n", vn);
-        }
-        call_args += ", " + vn;
     } else {
-        std::string rtype = (arg.type == fixed) ? "kamiwayland::Fixed" : "uint32_t";
+        const std::string_view rtype = arg.type == int32 ? "int32_t" : arg.type == fixed ? "kamiwayland::Fixed" : "uint32_t";
         if (!arg.enum_ref.empty()) {
-            decls += std::format("            auto {} = static_cast<{}>(read<{}>(s));\n", vn, resolve_enum(arg.enum_ref, iface, proto, pfx),
-                                 rtype);
+            decls += std::format("            auto {} = static_cast<{}>(read<{}>(s));\n", vn, types.enum_type(arg.enum_ref, iface), rtype);
         } else {
             decls += std::format("            auto {} = read<{}>(s);\n", vn, rtype);
         }
@@ -399,11 +428,10 @@ static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interfac
     }
 }
 
-static std::string emit_dispatch_case(const kscanner::Message& ev, const kscanner::Interface& iface, const std::string& pfx,
-                                      const kscanner::Protocol& proto) {
-    std::string decls, call_args;
+static std::string emit_dispatch_case(const kscanner::Message& ev, const kscanner::Interface& iface, ModuleTypes& types) {
+    std::string decls, objects, call_args;
     for (const auto& arg : ev.args)
-        emit_dispatch_arg(arg, iface, pfx, proto, decls, call_args);
+        emit_dispatch_arg(arg, iface, decls, objects, call_args, types);
 
     std::string mark_destroyed;
     if (ev.is_destructor) mark_destroyed = "            m_destroyed = true;\n";
@@ -417,10 +445,10 @@ static std::string emit_dispatch_case(const kscanner::Message& ev, const kscanne
                        "            on_{2}(*this{3});\n"
                        "            break;\n"
                        "        }}\n",
-                       ev.opcode, decls, ev.name, call_args, mark_destroyed);
+                       ev.opcode, decls, ev.name, call_args, objects + mark_destroyed);
 }
 
-static std::string emit_dispatch(const kscanner::Interface& iface, const std::string& pfx, const kscanner::Protocol& proto) {
+static std::string emit_dispatch(const kscanner::Interface& iface, ModuleTypes& types) {
     if (iface.events.empty()) {
         return "    void dispatch(uint16_t opcode, std::span<const std::byte>) override {\n"
                "        m_display.report_unknown_opcode(interface_name, m_id, opcode);\n"
@@ -429,7 +457,7 @@ static std::string emit_dispatch(const kscanner::Interface& iface, const std::st
 
     std::string cases;
     for (const auto& ev : iface.events)
-        cases += emit_dispatch_case(ev, iface, pfx, proto);
+        cases += emit_dispatch_case(ev, iface, types);
 
     // An unknown signature gives no descriptor count for the next event.
     return std::format("    void dispatch(uint16_t opcode, std::span<const std::byte> payload) override {{\n"
@@ -483,7 +511,7 @@ static std::string trace_table(std::string_view name, const std::vector<kscanner
     return out + "}};\n";
 }
 
-static std::string emit_interface(const kscanner::Interface& iface, const std::string& pfx, const kscanner::Protocol& proto) {
+static std::string emit_interface(const kscanner::Interface& iface, const std::string& pfx, ModuleTypes& types) {
     const std::string cname = class_name(iface.name, pfx);
 
     const kscanner::Message* dtor = nullptr;
@@ -589,11 +617,11 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
                 break;
             }
         if (nid >= 0 && req.args[nid].interface.empty())
-            out += emit_template_bind(req, pfx, iface, proto);
+            out += emit_template_bind(req, iface, types);
         else if (nid >= 0)
-            out += emit_factory(req, nid, pfx, iface, proto);
+            out += emit_factory(req, nid, iface, types);
         else
-            out += emit_regular_request(req, pfx, iface, proto);
+            out += emit_regular_request(req, iface, types);
     }
 
     if (dtor) {
@@ -608,13 +636,14 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
     for (const auto& ev : iface.events) {
         std::string sig = cname + "&";
         for (const auto& arg : ev.args)
-            sig += ", " + ev_cb_type(arg, iface, proto, pfx);
+            sig += ", " + ev_cb_type(arg, iface, types);
         out += std::format("    kamiwayland::EventHandler<{}> on_{};\n", sig, ev.name);
     }
     if (!iface.events.empty()) out += "\n";
 
-    out += emit_dispatch(iface, pfx, proto);
-    out += "private:\n    TraceMessage trace_message(bool outgoing, uint16_t opcode) const noexcept override {\n";
+    out += emit_dispatch(iface, types);
+    out += std::format("private:\n    const void* proxy_type() const noexcept override {{ return &proxy_tag<{}>; }}\n", cname);
+    out += "    TraceMessage trace_message(bool outgoing, uint16_t opcode) const noexcept override {\n";
     out += trace_table("requests", iface.requests);
     out += trace_table("events", iface.events);
     out += "        const auto table = outgoing ? std::span<const TraceMessage>(requests) : std::span<const TraceMessage>(events);\n"
@@ -626,11 +655,10 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
 // wl_display's own one-shot requests (sync -> wl_callback) take the same shape as
 // emit_one_shot_factory, but as a free function: there is no Object to own the
 // callback, so it goes straight into the Display.
-static std::string emit_display_one_shot(const kscanner::Message& req, size_t nid, const std::string& pfx, const kscanner::Protocol& proto,
-                                         const kscanner::Interface& target) {
-    const std::string cls = class_name(req.args[nid].interface, pfx);
-    const auto&       ev = target.events[0];
-    const CbSig       sig = event_cb_sig(ev, target, proto, pfx);
+static std::string emit_display_one_shot(const kscanner::Message& req, const InterfaceType& target, ModuleTypes& types) {
+    const std::string cls = types.cpp_name(target);
+    const auto&       ev = target.definition.events[0];
+    const CbSig       sig = event_cb_sig(ev, target.definition, types);
 
     std::string out;
     out +=
@@ -643,7 +671,7 @@ static std::string emit_display_one_shot(const kscanner::Message& req, size_t ni
     return out;
 }
 
-static std::string emit_display_helpers(const kscanner::Interface& display_iface, const std::string& pfx, const kscanner::Protocol& proto) {
+static std::string emit_display_helpers(const kscanner::Interface& display_iface, const std::string& pfx, ModuleTypes& types) {
     std::string out;
     for (const auto& en : display_iface.enums)
         out += emit_enum(en, display_iface, pfx);
@@ -656,11 +684,12 @@ static std::string emit_display_helpers(const kscanner::Interface& display_iface
                 break;
             }
         if (nid < 0) continue;
-        if (const kscanner::Interface* t = one_shot(req.args[nid].interface, proto)) {
-            out += emit_display_one_shot(req, nid, pfx, proto, *t);
+        const auto& target = types.lookup(req.args[nid].interface, display_iface);
+        if (one_shot(target.definition)) {
+            out += emit_display_one_shot(req, target, types);
             continue;
         }
-        const std::string ret = class_name(req.args[nid].interface, pfx);
+        const std::string ret = types.cpp_name(target);
         out += std::format("inline std::unique_ptr<{}> {}(kamiwayland::Display& d) {{\n", ret, sanitize(req.name));
         out += std::format("    return d.request_object<{}>({});\n", ret, req.opcode);
         out += "}\n\n";
@@ -670,15 +699,14 @@ static std::string emit_display_helpers(const kscanner::Interface& display_iface
 
 namespace kscanner {
 
-void generate(const Protocol& proto, const std::filesystem::path& outdir, std::string_view ns_override) {
-    const std::string pfx = find_prefix(proto);
-    const std::string ns = ns_override.empty() ? proto.name : std::string(ns_override);
+static std::string emit_module(const ProtocolModule& module, const InterfaceTypes& interfaces) {
+    const auto& [ns, proto] = module;
+    const auto  pfx = find_prefix(proto);
+    ModuleTypes types{interfaces, ns, {}};
 
     auto sorted = topo_sort(proto);
 
     std::string out;
-    out += std::format("export module {};\n", ns);
-    out += "import kamiwayland;\nimport std;\n\n";
     out += "using std::uint8_t;\nusing std::uint16_t;\nusing std::uint32_t;\nusing std::int32_t;\n\n";
     out += std::format("export namespace {} {{\n\n", ns);
 
@@ -696,23 +724,51 @@ void generate(const Protocol& proto, const std::filesystem::path& outdir, std::s
 
     for (size_t i : sorted) {
         if (proto.interfaces[i].name == "wl_display") continue;
-        out += emit_interface(proto.interfaces[i], pfx, proto);
+        out += emit_interface(proto.interfaces[i], pfx, types);
     }
 
     for (const auto& iface : proto.interfaces) {
         if (iface.name != "wl_display") continue;
-        out += emit_display_helpers(iface, pfx, proto);
+        out += emit_display_helpers(iface, pfx, types);
     }
 
     out += std::format("}} // namespace {}\n", ns);
 
-    auto          out_path = outdir / (ns + ".cppm");
-    std::ofstream f(out_path);
-    if (!f) {
-        std::println(std::cerr, "generate: cannot open {}", out_path.string());
-        std::exit(1);
+    auto header = std::format("export module {};\nimport kamiwayland;\nimport std;\n", ns);
+    for (const auto& dependency : types.imports)
+        header += std::format("import {};\n", dependency);
+    return header + "\n" + out;
+}
+
+void generate(std::span<const ProtocolModule> modules, const std::filesystem::path& outdir) {
+    InterfaceTypes        interfaces;
+    std::set<std::string> names;
+    for (const auto& [name, proto] : modules) {
+        if (!names.insert(name).second) {
+            std::println(std::cerr, "generate: duplicate module name '{}'", name);
+            std::exit(1);
+        }
+        const auto prefix = find_prefix(proto);
+        for (const auto& iface : proto.interfaces) {
+            auto [it, inserted] = interfaces.try_emplace(iface.name, name, class_name(iface.name, prefix), iface);
+            if (!inserted) {
+                std::println(std::cerr, "generate: interface '{}' is declared by both {} and {}", iface.name, it->second.module, name);
+                std::exit(1);
+            }
+        }
     }
-    f << out;
+
+    std::vector<std::string> sources;
+    for (const auto& module : modules)
+        sources.push_back(emit_module(module, interfaces));
+    for (auto [module, source] : std::views::zip(modules, sources)) {
+        auto          path = outdir / (module.name + ".cppm");
+        std::ofstream file(path);
+        if (!(file << source)) {
+            std::println(std::cerr, "generate: cannot write {}", path.string());
+            std::exit(1);
+        }
+    }
 }
 
 } // namespace kscanner

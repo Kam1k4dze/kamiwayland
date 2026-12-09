@@ -3,5 +3,10 @@ import :parser;
 import std;
 
 export namespace kscanner {
-void generate(const Protocol& proto, const std::filesystem::path& outdir, std::string_view ns_override = {});
+struct ProtocolModule {
+    std::string name;
+    Protocol    protocol;
+};
+
+void generate(std::span<const ProtocolModule> modules, const std::filesystem::path& outdir);
 } // namespace kscanner

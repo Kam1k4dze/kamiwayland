@@ -62,6 +62,15 @@ set_target_properties(myapp PROPERTIES CXX_MODULE_STD ON)
 
 `CXX_MODULE_STD ON` is required on any target that uses `import std;` directly.
 
+Supply the XMLs defining the objects and enums referenced by requests and events in the same invocation.
+Input order is arbitrary. For example, cursor-shape-v1 also needs tablet-v2
+because one of its requests takes a tablet tool. Generated request parameters
+use the owning module’s proxy type, with a pointer for nullable objects.
+For example, Linux DMA-BUF's `create_immed` returns a `std::unique_ptr<wl::Buffer>`,
+and its `created` event delivers the same owned type. Screencopy's SHM format
+argument uses `wl::ShmFormat` from the core module. A request named with a
+C++ keyword gets a trailing underscore, as in XDG foreign v1’s `export_()`.
+
 ### Without CMake
 
 Run kscanner manually to generate the protocol modules:
@@ -153,6 +162,12 @@ seat->on_capabilities = [&](wl::Seat& s, wl::SeatCapability caps) {
 };
 if (auto r = display.roundtrip(); !r) { /* handle */ }
 ```
+
+A named object argument in an event is a borrowed pointer to its generated proxy.
+A nullable argument can be null on the wire. A reference to a locally retired
+client proxy can also arrive as null while its ID awaits acknowledgement.
+The pointer expires if the proxy is released, including during nested dispatch.
+A typed `new_id` event such as `wl_data_device.data_offer` transfers ownership.
 
 **File descriptors:**
 

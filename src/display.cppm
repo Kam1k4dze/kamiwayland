@@ -189,6 +189,11 @@ public:
     [[nodiscard]] bool destroyed() const noexcept { return m_destroyed; }
 
 protected:
+    // Each generated C++ proxy class has its own identity, even when two
+    // independently generated modules describe the same protocol interface.
+    template<class T> static inline constexpr char proxy_tag = 0;
+    virtual const void*                            proxy_type() const noexcept { return nullptr; }
+
     struct TraceMessage {
         std::string_view name, signature;
     };
@@ -288,7 +293,7 @@ public:
             handle_display_event(msg->opcode, msg->payload);
         } else if (auto it = m_objects.find(msg->obj_id); it != m_objects.end()) {
             it->second->dispatch(msg->opcode, msg->payload);
-        } else if (auto zit = m_zombies.find(msg->obj_id); zit != m_zombies.end()) {
+        } else if (auto zit = m_zombies.find(msg->obj_id); zit != m_zombies.end() && !zit->second.empty()) {
             // Drain descriptors from in-flight events in socket order.
             if (msg->opcode < zit->second.size()) {
                 for (uint8_t n = zit->second[msg->opcode]; n > 0; --n)
@@ -303,6 +308,31 @@ public:
         return {};
     }
 
+    template<WaylandInterface T> std::unique_ptr<T> create_event_object(uint32_t id, uint32_t version) {
+        if (id < server_id_start || m_objects.contains(id)) {
+            m_error = std::format("invalid new id {} for {}", id, T::interface_name);
+            return {};
+        }
+        return std::make_unique<T>(*this, id, version);
+    }
+
+    template<class T> T* read_event_object(wire::SpanReader& reader, bool nullable) {
+        const auto id = wire::read<uint32_t>(reader);
+        if (!reader.ok()) return nullptr;
+        if (id == 0 && nullable) return nullptr;
+        if (id != 0) {
+            if (auto it = m_objects.find(id); it != m_objects.end()) {
+                auto* obj = it->second;
+                if (obj->proxy_type() == &Object::proxy_tag<T>) return obj->destroyed() ? nullptr : static_cast<T*>(obj);
+            } else if (m_zombies.contains(id)) {
+                return nullptr;
+            }
+        }
+        m_error = std::format("invalid object argument: expected {}, received id {}", T::interface_name, id);
+        reader.invalidate();
+        return nullptr;
+    }
+
     // Consume the next fd from the stream in arrival order.
     // Called by generated dispatch code for 'h'-type arguments.
     [[nodiscard]] int take_fd() noexcept { return m_conn.take_fd(); }
@@ -311,6 +341,7 @@ public:
 
     // Each live wire ID identifies exactly one proxy on this display.
     void register_object(Object* obj) {
+        if (obj->id() >= server_id_start) m_zombies.erase(obj->id());
         auto [it, inserted] = m_objects.emplace(obj->id(), obj);
         if (!inserted) {
             std::println(std::cerr, "kamiwayland: object id {} is still live as {}, so {} cannot claim it", obj->id(),
@@ -326,7 +357,9 @@ public:
         if (it == m_objects.end() || it->second != &object) return;
         m_objects.erase(it);
         forget_owned_by(id);
-        if (!event_fd_counts.empty()) m_zombies.insert_or_assign(id, event_fd_counts);
+        // Client IDs remain reserved until delete_id. Their in-flight mentions
+        // resolve to null even when their own events carry no descriptors.
+        if (id < server_id_start || !event_fd_counts.empty()) m_zombies.insert_or_assign(id, event_fd_counts);
     }
 
     // Owner id zero is reserved for display-scoped callbacks such as sync().
@@ -373,7 +406,8 @@ private:
         });
     }
 
-    unsigned m_dispatch_depth = 0;
+    static constexpr uint32_t server_id_start = 0xff000000u;
+    unsigned                  m_dispatch_depth = 0;
     // A failed request may have allocated a proxy or sent part of a message.
     // Shut down the socket so an external loop observes failure even on an idle display.
     std::unexpected<std::string> transport_failure(std::string reason) {
@@ -565,10 +599,18 @@ inline void Display::handle_display_event(uint16_t opcode, std::span<const std::
             break;
         }
         case 1: { // wl_display::delete_id - ID safe to reuse
-            uint32_t id = wire::read<uint32_t>(s);
-            m_objects.erase(id);
-            forget_owned_by(id);
+            uint32_t   id = wire::read<uint32_t>(s);
+            const auto object = m_objects.find(id);
+            if (!s.ok() || id < 2 || id >= server_id_start || (object == m_objects.end() && !m_zombies.contains(id))) {
+                m_error = std::format("invalid wl_display.delete_id: {}", id);
+                break;
+            }
+            if (object != m_objects.end()) {
+                object->second->m_destroyed = true;
+                m_objects.erase(object);
+            }
             m_zombies.erase(id);
+            forget_owned_by(id);
             m_free_ids.push_back(id);
             break;
         }
