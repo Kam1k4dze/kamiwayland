@@ -291,9 +291,14 @@ static std::string emit_one_shot_factory(const kscanner::Message& req, const ksc
     return out;
 }
 
+static std::string request_send(const kscanner::Message& req, const std::string& args) {
+    return std::format("{}({}{})", req.is_destructor ? "send_destructor" : "send", req.opcode, args.empty() ? "" : ", " + args);
+}
+
 static std::string emit_factory(const kscanner::Message& req, size_t nid, const kscanner::Interface& iface, ModuleTypes& types) {
     const auto& target = types.lookup(req.args[nid].interface, iface);
-    if (one_shot(target.definition)) return emit_one_shot_factory(req, iface, target, types);
+    // A consuming factory cannot own the callback it returns.
+    if (!req.is_destructor && one_shot(target.definition)) return emit_one_shot_factory(req, iface, target, types);
     const std::string ret = types.cpp_name(target);
     std::string       params, send_args;
     for (const auto& arg : req.args) {
@@ -309,7 +314,7 @@ static std::string emit_factory(const kscanner::Message& req, size_t nid, const 
     out += std::format("    [[nodiscard]] std::unique_ptr<{}> {}({}) {{\n", ret, sanitize(req.name), params);
     if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out += std::format("        auto obj = alloc_object<{}>(m_version);\n", ret);
-    out += std::format("        send({}{});\n", req.opcode, send_args.empty() ? "" : ", " + send_args);
+    out += std::format("        {};\n", request_send(req, send_args));
     out += "        return obj;\n    }\n\n";
     return out;
 }
@@ -333,7 +338,7 @@ static std::string emit_template_bind(const kscanner::Message& req, const kscann
     if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out += "        const uint32_t ver = std::min(version, T::interface_version);\n";
     out += "        auto obj = alloc_object<T>(ver);\n";
-    out += std::format("        send({}{});\n", req.opcode, send_args.empty() ? "" : ", " + send_args);
+    out += std::format("        {};\n", request_send(req, send_args));
     out += "        return obj;\n    }\n\n";
     const std::string fwd = [&] {
         std::string args;
@@ -368,17 +373,10 @@ static std::string emit_regular_request(const kscanner::Message& req, const ksca
         params += (params.empty() ? "" : ", ") + pt + " " + sanitize(arg.name);
         send_args += (send_args.empty() ? "" : ", ") + se;
     }
-    if (req.since <= 1) {
-        if (send_args.empty()) return std::format("    void {}() {{ send({}); }}\n\n", sanitize(req.name), req.opcode);
-        return std::format("    void {}({}) {{ send({}, {}); }}\n\n", sanitize(req.name), params, req.opcode, send_args);
-    }
-    std::string out;
-    out += std::format("    void {}({}) {{\n", sanitize(req.name), params);
-    out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
-    out +=
-        send_args.empty() ? std::format("        send({});\n", req.opcode) : std::format("        send({}, {});\n", req.opcode, send_args);
-    out += "    }\n\n";
-    return out;
+    const auto call = request_send(req, send_args);
+    if (req.since <= 1) return std::format("    void {}({}) {{ {}; }}\n\n", sanitize(req.name), params, call);
+    return std::format("    void {}({}) {{\n        version_check({}, \"{}\");\n        {};\n    }}\n\n", sanitize(req.name), params,
+                       req.since, req.name, call);
 }
 
 static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interface& iface, std::string& decls, std::string& objects,
@@ -533,12 +531,14 @@ static std::string trace_table(std::string_view name, const std::vector<kscanner
 static std::string emit_interface(const kscanner::Interface& iface, const std::string& pfx, ModuleTypes& types) {
     const std::string cname = class_name(iface.name, pfx);
 
-    const kscanner::Message* dtor = nullptr;
-    for (const auto& req : iface.requests)
-        if (req.is_destructor) {
-            dtor = &req;
-            break;
-        }
+    // A terminal request may submit work or select between different outcomes.
+    // Automatic cleanup needs a single, argument-free destroy or release request.
+    auto                     terminal = iface.requests | std::views::filter(&kscanner::Message::is_destructor);
+    const kscanner::Message* cleanup = nullptr;
+    if (std::ranges::distance(terminal) == 1) {
+        const auto& req = *terminal.begin();
+        if (req.args.empty() && (req.name == "destroy" || req.name == "release")) cleanup = &req;
+    }
 
     // How many 'h'-type arguments each event carries, indexed by opcode - consulted
     // when an event arrives for an id this client already destroyed locally (see
@@ -628,7 +628,7 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
     }
 
     for (const auto& req : iface.requests) {
-        if (req.is_destructor) continue;
+        if (&req == cleanup && req.name == "destroy") continue;
         int nid = -1;
         for (int i = 0; i < static_cast<int>(req.args.size()); ++i)
             if (req.args[i].type == new_id) {
@@ -643,13 +643,11 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
             out += emit_regular_request(req, iface, types);
     }
 
-    if (dtor) {
-        // A destructor can itself be version-gated (wl_pointer.release is since 3).
-        // Below that the opcode does not exist: drop it locally rather than send.
-        const std::string guard = dtor->since > 1 ? std::format("if (m_version >= {}) ", dtor->since) : std::string{};
-        out += std::format("    void destroy() {{ if (!m_destroyed) {{ m_destroyed = true; {}send({}); }} }}\n"
-                           "    ~{}() override {{ destroy(); }}\n\n",
-                           guard, dtor->opcode, cname);
+    if (cleanup) {
+        const auto call = cleanup->name == "release" ? "release()" : request_send(*cleanup, "");
+        out += "    void destroy() {\n        if (destroyed()) return;\n";
+        if (cleanup->since > 1) out += std::format("        if (m_version < {}) {{ retire(); return; }}\n", cleanup->since);
+        out += std::format("        {};\n    }}\n    ~{}() override {{ destroy(); }}\n\n", call, cname);
     }
 
     if (iface.name == "wl_registry")

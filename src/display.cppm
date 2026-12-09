@@ -289,8 +289,7 @@ public:
 
     virtual void dispatch(uint16_t opcode, std::span<const std::byte> payload) = 0;
 
-    // True once the wire object is gone - either destroy() was sent, or the
-    // compositor destroyed it by delivering a destructor event.
+    // A retired proxy can no longer send requests or be used as an object argument.
     [[nodiscard]] bool destroyed() const noexcept { return m_destroyed; }
 
 protected:
@@ -320,6 +319,12 @@ protected:
         do_send(opcode, buf);
     }
 
+    template<typename... Args> void send_destructor(uint16_t opcode, Args&&... args) {
+        send(opcode, std::forward<Args>(args)...);
+        retire();
+    }
+    void retire();
+
     template<WaylandInterface T> [[nodiscard]] std::unique_ptr<T> alloc_object(uint32_t ver) {
         return std::make_unique<T>(m_display, do_alloc_id(), ver);
     }
@@ -338,6 +343,7 @@ protected:
 
 private:
     friend class Display;
+    void                   require_live() const;
     bool                   same_display(const Object* arg) const;
     template<class T> bool valid_argument(const T& arg) const {
         if constexpr (std::is_convertible_v<const T&, const Object&>)
@@ -594,14 +600,29 @@ inline Object::~Object() {
     m_display.unregister_object(*this, m_event_fd_counts);
 }
 
+inline void Object::retire() {
+    m_destroyed = true;
+    m_display.unregister_object(*this, m_event_fd_counts);
+}
+
+inline void Object::require_live() const {
+    if (m_destroyed) {
+        std::println(std::cerr, "kamiwayland: request used retired {}#{}", interface(), id());
+        std::abort();
+    }
+}
+
 inline bool Object::same_display(const Object* arg) const {
-    if (!arg || &arg->m_display == &m_display) return true;
+    if (!arg) return true;
+    arg->require_live();
+    if (&arg->m_display == &m_display) return true;
     if (!m_display.m_error)
         m_display.transport_failure(std::format("{} request used {} from a different display", interface(), arg->interface()));
     return false;
 }
 
 inline void Object::do_send(uint16_t opcode, const MsgBuf& buf) {
+    require_live();
     m_display.raw_send(m_id, opcode, buf.data(), buf.fds());
 }
 

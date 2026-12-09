@@ -419,9 +419,18 @@ if (auto r = display.roundtrip(); !r) { /* r.error() */ }
 
 ### RAII and version safety
 
-Each object's destructor sends the protocol destroy request automatically, or nothing at all if the request doesn't
-exist yet at the negotiated version (`wl_pointer.release` is since 3 — a `Pointer` bound below that just drops on
-destruction, since the compositor has no opcode for it either way). `try_bind<T>` caps the bound version at the
+A proxy with a single, argument-free terminal request named `destroy` or `release` sends it
+automatically on destruction. Its `destroy()` method performs the same cleanup early. Below the
+request's negotiated version, cleanup retires the proxy locally. A protocol `release()` request
+can also be sent by name on versions that support it.
+
+Other terminal requests are explicit. For example, `auto lease = request->submit()` returns the new
+DRM lease and retires the request. On the session lock's `finished` event, a client calls
+`unlock_and_destroy()` if it received `locked`, or `destroy()` if the compositor denied the lock.
+Dropping one of these proxies releases its local bookkeeping. The compositor
+can retain the object until disconnect if the client omits the terminal request.
+
+`try_bind<T>` caps the bound version at the
 minimum of the compositor-advertised and client-maximum versions. Requests with a `since` attribute check the
 negotiated version at the call site and abort with a diagnostic rather than sending an invalid request the compositor
 will reject with a fatal error.
