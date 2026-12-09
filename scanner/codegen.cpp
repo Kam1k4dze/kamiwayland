@@ -349,10 +349,11 @@ static std::string emit_template_bind(const kscanner::Message& req, const kscann
                        "                  uint32_t min_version = 1) {{\n",
                        req.name, params);
     out += "        if (iface != T::interface_name) return false;\n";
-    out += "        if (version < min_version) {\n";
+    out += "        const auto supported = std::min(version, T::interface_version);\n";
+    out += "        if (supported < min_version) {\n";
     out += "            std::println(std::cerr,\n"
-           "                         \"kamiwayland: {} advertises version {}, but this client needs {}\",\n"
-           "                         T::interface_name, version, min_version);\n";
+           "                         \"kamiwayland: {} can bind at version {}, but this client needs {}\",\n"
+           "                         T::interface_name, supported, min_version);\n";
     out += "            return false;\n";
     out += "        }\n";
     out += std::format("        target = {}<T>({});\n", sanitize(req.name), fwd);
@@ -433,8 +434,14 @@ static std::string emit_dispatch_case(const kscanner::Message& ev, const kscanne
     for (const auto& arg : ev.args)
         emit_dispatch_arg(arg, iface, decls, objects, call_args, types);
 
-    std::string mark_destroyed;
-    if (ev.is_destructor) mark_destroyed = "            m_destroyed = true;\n";
+    std::string update;
+    if (ev.is_destructor) update = "            m_destroyed = true;\n";
+    if (iface.name == "wl_registry") {
+        if (ev.name == "global")
+            update += "            m_globals.push_back({*this, name, interface, version});\n";
+        else if (ev.name == "global_remove")
+            update += "            std::erase_if(m_globals, [name](const auto& g) { return g.name == name; });\n";
+    }
 
     // A malformed length prefix latches SpanReader; deliver nothing rather than
     // call the handler with a truncated or zero-filled value.
@@ -445,7 +452,7 @@ static std::string emit_dispatch_case(const kscanner::Message& ev, const kscanne
                        "            on_{2}(*this{3});\n"
                        "            break;\n"
                        "        }}\n",
-                       ev.opcode, decls, ev.name, call_args, objects + mark_destroyed);
+                       ev.opcode, decls, ev.name, call_args, objects + update);
 }
 
 static std::string emit_dispatch(const kscanner::Interface& iface, ModuleTypes& types) {
@@ -633,7 +640,16 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
                            guard, dtor->opcode, cname);
     }
 
+    if (iface.name == "wl_registry")
+        out += std::format(
+            "    [[nodiscard]] std::span<const kamiwayland::GlobalAnnouncement<{}>> globals() const noexcept {{ return m_globals; }}\n\n",
+            cname);
+
     for (const auto& ev : iface.events) {
+        if (iface.name == "wl_registry" && ev.name == "global") {
+            out += std::format("    kamiwayland::GlobalEventHandler<{}> on_global;\n", cname);
+            continue;
+        }
         std::string sig = cname + "&";
         for (const auto& arg : ev.args)
             sig += ", " + ev_cb_type(arg, iface, types);
@@ -643,6 +659,7 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
 
     out += emit_dispatch(iface, types);
     out += std::format("private:\n    const void* proxy_type() const noexcept override {{ return &proxy_tag<{}>; }}\n", cname);
+    if (iface.name == "wl_registry") out += std::format("    std::vector<kamiwayland::GlobalAnnouncement<{}>> m_globals;\n", cname);
     out += "    TraceMessage trace_message(bool outgoing, uint16_t opcode) const noexcept override {\n";
     out += trace_table("requests", iface.requests);
     out += trace_table("events", iface.events);

@@ -31,6 +31,62 @@ concept WaylandInterface = requires {
     { T::interface_version } -> std::convertible_to<uint32_t>;
 };
 
+template<class Registry> struct GlobalAnnouncement {
+    std::reference_wrapper<Registry> registry;
+    uint32_t                         name;
+    std::string                      interface;
+    uint32_t                         version;
+
+    template<WaylandInterface T> [[nodiscard]] bool matches(uint32_t min_version = 1) const noexcept {
+        return interface == T::interface_name && std::min(version, T::interface_version) >= min_version;
+    }
+};
+
+// One selected binding from a single registry. A failed match preserves it.
+template<WaylandInterface T> class Global {
+    std::unique_ptr<T> m_proxy;
+    uint32_t           m_name{};
+
+    template<class Registry> bool bind(const GlobalAnnouncement<Registry>& global) {
+        auto proxy = global.registry.get().template bind<T>(global.name, global.version);
+        m_name = global.name;
+        m_proxy = std::move(proxy);
+        return true;
+    }
+
+public:
+    template<class Registry> bool try_bind(const GlobalAnnouncement<Registry>& global, uint32_t min_version = 1) {
+        return !m_proxy && try_replace(global, min_version);
+    }
+
+    template<class Registry>
+        requires requires(const Registry& r) { r.globals(); }
+    bool try_bind(const Registry& registry, uint32_t min_version = 1) {
+        if (m_proxy) return false;
+        for (const auto& global : registry.globals())
+            if (global.template matches<T>(min_version)) return bind(global);
+        return false;
+    }
+
+    template<class Registry> bool try_replace(const GlobalAnnouncement<Registry>& global, uint32_t min_version = 1) {
+        if (!global.template matches<T>(min_version)) return false;
+        const auto available = global.registry.get().globals();
+        const auto it = std::ranges::find(available, global.name, &GlobalAnnouncement<Registry>::name);
+        return it != available.end() && it->template matches<T>(min_version) && bind(*it);
+    }
+
+    bool remove(uint32_t name) {
+        if (!m_proxy || m_name != name) return false;
+        m_proxy.reset();
+        return true;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return bool(m_proxy); }
+    [[nodiscard]] T*       get() const noexcept { return m_proxy.get(); }
+    T*                     operator->() const noexcept { return m_proxy.get(); }
+    T&                     operator*() const noexcept { return *m_proxy; }
+};
+
 template<class... Args> class EventHandler {
     using Function = std::function<void(Args...)>;
     struct Binding {
@@ -82,6 +138,30 @@ public:
             Invocation call(*b);
             b->fn(std::forward<Args>(args)...);
         }
+    }
+};
+
+// Both callback signatures use the same event slot and dispatch lifetime.
+template<class Registry> class GlobalEventHandler : public EventHandler<Registry&, uint32_t, std::string_view, uint32_t> {
+    using Base = EventHandler<Registry&, uint32_t, std::string_view, uint32_t>;
+
+public:
+    using Base::operator=;
+
+    template<class F>
+        requires std::invocable<F&, GlobalAnnouncement<Registry>> && (!std::invocable<F&, Registry&, uint32_t, std::string_view, uint32_t>)
+    GlobalEventHandler& operator=(F fn) {
+        // Empty function pointers and std::function clear an installed handler.
+        if constexpr (requires { fn == nullptr; }) {
+            if (fn == nullptr) {
+                Base::operator=(nullptr);
+                return *this;
+            }
+        }
+        Base::operator=([fn = std::move(fn)](Registry & reg, uint32_t name, std::string_view iface, uint32_t version) mutable {
+            std::invoke(fn, GlobalAnnouncement<Registry>{reg, name, std::string(iface), version});
+        });
+        return *this;
     }
 };
 
@@ -209,6 +289,7 @@ protected:
     }
 
     template<typename... Args> void send(uint16_t opcode, Args&&... args) {
+        if (!(valid_argument(args) && ...)) return;
         MsgBuf buf;
         if constexpr (sizeof...(args) > 0) (buf << ... << std::forward<Args>(args));
         do_send(opcode, buf);
@@ -232,6 +313,15 @@ protected:
 
 private:
     friend class Display;
+    bool                   same_display(const Object* arg) const;
+    template<class T> bool valid_argument(const T& arg) const {
+        if constexpr (std::is_convertible_v<const T&, const Object&>)
+            return same_display(&arg);
+        else if constexpr (std::is_convertible_v<T, const Object*>)
+            return same_display(arg);
+        else
+            return true;
+    }
     void     do_send(uint16_t opcode, const MsgBuf& buf);
     uint32_t do_alloc_id();
     void     do_own(std::unique_ptr<Object> obj);
@@ -408,6 +498,7 @@ private:
 
     static constexpr uint32_t server_id_start = 0xff000000u;
     unsigned                  m_dispatch_depth = 0;
+    friend class Object;
     // A failed request may have allocated a proxy or sent part of a message.
     // Shut down the socket so an external loop observes failure even on an idle display.
     std::unexpected<std::string> transport_failure(std::string reason) {
@@ -476,6 +567,13 @@ inline Object::Object(Display& d, uint32_t id, uint32_t version, std::string_vie
 
 inline Object::~Object() {
     m_display.unregister_object(*this, m_event_fd_counts);
+}
+
+inline bool Object::same_display(const Object* arg) const {
+    if (!arg || &arg->m_display == &m_display) return true;
+    if (!m_display.m_error)
+        m_display.transport_failure(std::format("{} request used {} from a different display", interface(), arg->interface()));
+    return false;
 }
 
 inline void Object::do_send(uint16_t opcode, const MsgBuf& buf) {

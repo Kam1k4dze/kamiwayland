@@ -131,6 +131,33 @@ if (surface->version() >= wl::Surface::damage_buffer_since) surface->damage_buff
 if (pointer->version() >= wl::Pointer::frame_since) /* wl_pointer.frame will arrive */;
 ```
 
+A tracked binding keeps the selected proxy and its announcement name together.
+A one-argument `on_global` handler receives the announcement from the registry.
+`registry->globals()` returns a read-only span in announcement order. The
+registry updates it before either callback runs, even with no handler installed.
+Use the span before the next registry update, including nested dispatch. A copy
+of an announcement owns its interface string and borrows the registry. Binding a
+saved announcement checks that the name still advertises a compatible interface.
+
+```cpp
+kamiwayland::Global<wl::Seat> seat;
+registry->on_global = [&](auto global) {
+    if (seat.try_bind(global, wl::Pointer::frame_since)) setup_seat(*seat);
+};
+registry->on_global_remove = [&](wl::Registry&, uint32_t name) {
+    if (seat.remove(name)) clear_seat_input();
+};
+```
+
+`seat.try_bind(*registry, wl::Pointer::frame_since)` fills an empty slot with
+the first currently advertised compatible seat. Call it after initial discovery
+or after releasing a withdrawn seat to choose a replacement. A client handling
+several seats can iterate `registry->globals()` and bind each matching announcement.
+
+`try_bind` fills an empty slot. To deliberately switch to a newly announced
+global, use `try_replace`. A failed match and withdrawal of an older binding
+both preserve the selection. Use each tracked slot with one registry.
+
 **Arrays:**
 
 `wl_array` is untyped on the wire, so the element type comes from the call site:
@@ -168,6 +195,9 @@ A nullable argument can be null on the wire. A reference to a locally retired
 client proxy can also arrive as null while its ID awaits acknowledgement.
 The pointer expires if the proxy is released, including during nested dispatch.
 A typed `new_id` event such as `wl_data_device.data_offer` transfers ownership.
+
+Request object arguments must belong to the receiver's display. Mixing connections
+fails dispatch on the sending display and suppresses the request.
 
 **File descriptors:**
 
