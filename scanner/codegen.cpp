@@ -199,10 +199,6 @@ static std::string emit_enum(const kscanner::Enum& en, const kscanner::Interface
     return out;
 }
 
-// A one-shot completion object: no requests of its own, exactly one event, and that
-// event is a destructor. wl_callback is the only interface shaped this way today, but
-// the check is structural rather than a name match, so a future interface with the
-// same shape is picked up without this code changing.
 static const kscanner::Interface* one_shot(const std::string& name, const kscanner::Protocol& proto) {
     for (const auto& i : proto.interfaces) {
         if (i.name != name) continue;
@@ -228,8 +224,6 @@ static CbSig event_cb_sig(const kscanner::Message& ev, const kscanner::Interface
     return sig;
 }
 
-// A request that creates a one-shot takes a completion callback instead of returning
-// the object; the Display owns it and reaps it once the event has fired.
 static std::string emit_one_shot_factory(const kscanner::Message& req, size_t nid, const std::string& pfx, const kscanner::Interface& iface,
                                          const kscanner::Protocol& proto, const kscanner::Interface& target) {
     const std::string  cls = class_name(req.args[nid].interface, pfx);
@@ -308,9 +302,6 @@ static std::string emit_template_bind(const kscanner::Message& req, const std::s
     out += "        auto obj = alloc_object<T>(ver);\n";
     out += std::format("        send({}{});\n", req.opcode, send_args.empty() ? "" : ", " + send_args);
     out += "        return obj;\n    }\n\n";
-    // try_bind<T>: type-safe helper for on_global handlers. Below min_version the
-    // global is recognised, reported, and left unbound - true means bound, so the
-    // caller is never one version check away from a null target.
     const std::string fwd = [&] {
         std::string args;
         for (const auto& arg : req.args) {
@@ -362,8 +353,7 @@ static void emit_dispatch_arg(const kscanner::Arg& arg, const kscanner::Interfac
     std::string vn = sanitize(arg.name);
 
     if (arg.type == fd) {
-        // No fd actually queued (take_fd() == -1) is a malformed message, matching
-        // libwayland's own decoder - not a silently-invalid fd passed through.
+        // Each fd argument consumes one descriptor from the connection queue.
         decls += std::format("            kamiwayland::OwnedFd {0}{{m_display.take_fd()}};\n", vn);
         decls += std::format("            if (!{0}) s.invalidate();\n", vn);
         call_args += std::format(", std::move({})", vn);
@@ -415,24 +405,22 @@ static std::string emit_dispatch_case(const kscanner::Message& ev, const kscanne
     for (const auto& arg : ev.args)
         emit_dispatch_arg(arg, iface, pfx, proto, decls, call_args);
 
-    std::string tail;
-    if (ev.is_destructor) tail = "            m_destroyed = true;\n";
+    std::string mark_destroyed;
+    if (ev.is_destructor) mark_destroyed = "            m_destroyed = true;\n";
 
     // A malformed length prefix latches SpanReader; deliver nothing rather than
     // call the handler with a truncated or zero-filled value.
     return std::format("        case {0}: {{\n"
                        "{1}"
                        "            if (!s.ok()) break;\n"
-                       "            if (on_{2}) on_{2}(*this{3});\n"
                        "{4}"
+                       "            on_{2}(*this{3});\n"
                        "            break;\n"
                        "        }}\n",
-                       ev.opcode, decls, ev.name, call_args, tail);
+                       ev.opcode, decls, ev.name, call_args, mark_destroyed);
 }
 
 static std::string emit_dispatch(const kscanner::Interface& iface, const std::string& pfx, const kscanner::Protocol& proto) {
-    // No declared events doesn't mean no opcode can ever arrive - equivalent to
-    // the switch's default case below, just with no cases to fall through first.
     if (iface.events.empty()) {
         return "    void dispatch(uint16_t opcode, std::span<const std::byte>) override {\n"
                "        m_display.report_unknown_opcode(interface_name, m_id, opcode);\n"
@@ -443,8 +431,7 @@ static std::string emit_dispatch(const kscanner::Interface& iface, const std::st
     for (const auto& ev : iface.events)
         cases += emit_dispatch_case(ev, iface, pfx, proto);
 
-    // Unknown opcode: no way to know how many fds it carried, so (matching
-    // libwayland-client) the connection is reported broken rather than ignored.
+    // An unknown signature gives no descriptor count for the next event.
     return std::format("    void dispatch(uint16_t opcode, std::span<const std::byte> payload) override {{\n"
                        "        using kamiwayland::wire::read;\n"
                        "        kamiwayland::wire::SpanReader s(payload);\n"
@@ -622,7 +609,7 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
         std::string sig = cname + "&";
         for (const auto& arg : ev.args)
             sig += ", " + ev_cb_type(arg, iface, proto, pfx);
-        out += std::format("    std::function<void({})> on_{};\n", sig, ev.name);
+        out += std::format("    kamiwayland::EventHandler<{}> on_{};\n", sig, ev.name);
     }
     if (!iface.events.empty()) out += "\n";
 

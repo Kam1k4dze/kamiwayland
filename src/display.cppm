@@ -31,6 +31,60 @@ concept WaylandInterface = requires {
     { T::interface_version } -> std::convertible_to<uint32_t>;
 };
 
+template<class... Args> class EventHandler {
+    using Function = std::function<void(Args...)>;
+    struct Binding {
+        Function                  fn;
+        std::unique_ptr<Binding>* retire_to = nullptr;
+    };
+    std::unique_ptr<Binding> m_binding;
+
+    // When the slot releases an executing binding, its outermost invocation
+    // becomes the owner. Nested calls borrow the same callable and captures.
+    struct Invocation {
+        Binding&                 binding;
+        std::unique_ptr<Binding> retired;
+
+        explicit Invocation(Binding& b) : binding(b) {
+            if (!b.retire_to) b.retire_to = &retired;
+        }
+        ~Invocation() {
+            if (binding.retire_to == &retired) binding.retire_to = nullptr;
+        }
+    };
+
+    void replace(std::unique_ptr<Binding> next) noexcept {
+        m_binding.swap(next);
+        if (next && next->retire_to) *next->retire_to = std::move(next);
+    }
+
+public:
+    EventHandler() = default;
+    EventHandler(const EventHandler& other) : m_binding(other ? std::make_unique<Binding>(other.m_binding->fn) : nullptr) {}
+    EventHandler(EventHandler&&) noexcept = default;
+    EventHandler& operator=(EventHandler other) noexcept {
+        m_binding.swap(other.m_binding);
+        return *this;
+    }
+    ~EventHandler() { replace(nullptr); }
+
+    EventHandler& operator=(Function fn) {
+        replace(fn ? std::make_unique<Binding>(std::move(fn)) : nullptr);
+        return *this;
+    }
+    EventHandler& operator=(std::nullptr_t) noexcept {
+        replace(nullptr);
+        return *this;
+    }
+    explicit operator bool() const noexcept { return bool(m_binding); }
+    void     operator()(Args... args) const {
+        if (auto* b = m_binding.get()) {
+            Invocation call(*b);
+            b->fn(std::forward<Args>(args)...);
+        }
+    }
+};
+
 // wl_array argument. Untyped on the wire, so the element type comes from the call
 // site via as<T>().
 //
@@ -188,7 +242,10 @@ public:
         return std::expected<Display, std::string>(std::in_place, std::move(*conn));
     }
 
-    ~Display() = default;
+    ~Display() {
+        decltype(m_owned) pending;
+        pending.swap(m_owned);
+    }
     Display(const Display&) = delete;
     Display& operator=(const Display&) = delete;
     // Live proxies refer to this display by address.
@@ -226,6 +283,7 @@ public:
 
         if (m_trace) trace(false, msg->obj_id, msg->opcode, msg->payload, m_conn.pending_fds());
         // fds are consumed lazily via take_fd() during dispatch (FIFO across messages)
+        ++m_dispatch_depth;
         if (msg->obj_id == 1) {
             handle_display_event(msg->opcode, msg->payload);
         } else if (auto it = m_objects.find(msg->obj_id); it != m_objects.end()) {
@@ -239,7 +297,7 @@ public:
                 report_unknown_opcode("(destroyed object)", msg->obj_id, msg->opcode);
             }
         }
-        if (!m_owned.empty()) std::erase_if(m_owned, [](const auto& p) { return p.second->destroyed(); });
+        if (--m_dispatch_depth == 0) discard_owned([](const auto& p) { return p.second->destroyed(); });
         // After a wl_display.error the connection is permanently broken.
         if (m_error) return std::unexpected(*m_error);
         return {};
@@ -261,20 +319,22 @@ public:
         }
     }
     // event_fd_counts is the dying object's own table - see m_zombies below.
-    void unregister_object(uint32_t id, std::span<const uint8_t> event_fd_counts) {
-        m_objects.erase(id);
+    void unregister_object(Object& object, std::span<const uint8_t> event_fd_counts) {
+        const auto id = object.id();
+        const auto it = m_objects.find(id);
+        // A nested dispatch may already have processed delete_id and reused the id.
+        if (it == m_objects.end() || it->second != &object) return;
+        m_objects.erase(it);
+        forget_owned_by(id);
         if (!event_fd_counts.empty()) m_zombies.insert_or_assign(id, event_fd_counts);
     }
 
-    // Reaped after dispatch returns, never during: the generated dispatch writes to
-    // the object after the handler returns, so freeing it from inside the handler
-    // would be a use-after-free. owner_id 0 means no scoping owner (the display's
-    // own sync()) - real object ids start at 2, so forget_owned_by never matches it.
+    // Owner id zero is reserved for display-scoped callbacks such as sync().
     void own(std::unique_ptr<Object> obj) { m_owned.emplace_back(0u, std::move(obj)); }
     void own(uint32_t owner_id, std::unique_ptr<Object> obj) { m_owned.emplace_back(owner_id, std::move(obj)); }
 
     void forget_owned_by(uint32_t owner_id) {
-        std::erase_if(m_owned, [owner_id](const auto& p) { return p.first == owner_id; });
+        discard_owned([owner_id](const auto& p) { return p.first == owner_id; });
     }
 
     [[nodiscard]] uint32_t alloc_id() {
@@ -299,9 +359,21 @@ public:
             m_error = std::format("{}#{}: received unknown opcode {} (protocol/version mismatch with compositor)", interface, id, opcode);
     }
 
-    std::function<void(uint32_t obj_id, uint32_t code, std::string_view msg)> on_error;
+    EventHandler<uint32_t, uint32_t, std::string_view> on_error;
 
 private:
+    // An Object destructor can cancel its own children. Detach every match
+    // before destructors run so nested cancellation sees a consistent registry.
+    template<class Predicate> void discard_owned(Predicate matches) {
+        std::vector<std::unique_ptr<Object>> retired;
+        std::erase_if(m_owned, [&](auto& entry) {
+            if (!matches(entry)) return false;
+            retired.push_back(std::move(entry.second));
+            return true;
+        });
+    }
+
+    unsigned m_dispatch_depth = 0;
     // A failed request may have allocated a proxy or sent part of a message.
     // Shut down the socket so an external loop observes failure even on an idle display.
     std::unexpected<std::string> transport_failure(std::string reason) {
@@ -369,8 +441,7 @@ inline Object::Object(Display& d, uint32_t id, uint32_t version, std::string_vie
 }
 
 inline Object::~Object() {
-    m_display.forget_owned_by(m_id);
-    m_display.unregister_object(m_id, m_event_fd_counts);
+    m_display.unregister_object(*this, m_event_fd_counts);
 }
 
 inline void Object::do_send(uint16_t opcode, const MsgBuf& buf) {
@@ -496,6 +567,7 @@ inline void Display::handle_display_event(uint16_t opcode, std::span<const std::
         case 1: { // wl_display::delete_id - ID safe to reuse
             uint32_t id = wire::read<uint32_t>(s);
             m_objects.erase(id);
+            forget_owned_by(id);
             m_zombies.erase(id);
             m_free_ids.push_back(id);
             break;

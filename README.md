@@ -140,7 +140,11 @@ and remain valid until the handler returns. Copy values to retain them longer.
 
 **Event callbacks:**
 
-All events are `std::function` members named `on_<event>`. Set them before the roundtrip that delivers the events:
+Assign a callable to `on_<event>` before the roundtrip that delivers the event.
+A handler may clear or replace itself, or release its proxy. Its callable and
+captures live until the call returns. References to a released proxy expire
+immediately. A nested dispatch sees the currently installed handler. The display
+must outlive dispatch.
 
 ```cpp
 seat->on_capabilities = [&](wl::Seat& s, wl::SeatCapability caps) {
