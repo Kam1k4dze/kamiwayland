@@ -105,13 +105,10 @@ registry->on_global = [&](wl::Registry& reg, uint32_t name, std::string_view ifa
 if (auto r = display.roundtrip(); !r) { /* handle */ }
 ```
 
-`try_bind<T>` compares `iface` against `T::interface_name`, caps the bound version at the minimum of the
-compositor-advertised and client-maximum versions, writes the result into `target`, and returns true only when
-`target` was actually bound — so `if (reg.try_bind<T>(...)) { use(*target); }` is always safe, never a null deref.
-
-`min_version` is the version your code needs. Below it the global is recognised, reported (interface and both
-versions), and left unbound — `try_bind` returns false exactly as it would for a name that didn't match, so your own
-missing-global path handles it, instead of an abort inside a request much later:
+`try_bind<T>` binds a matching global at the lower of the advertised version and
+`T::interface_version`. It returns true after assigning the proxy to `target`.
+Pass `min_version` when the client requires a particular request or event.
+A mismatched interface or insufficient version leaves `target` unchanged.
 
 ```cpp
 // wl_surface.damage_buffer is since 4
@@ -131,15 +128,15 @@ if (pointer->version() >= wl::Pointer::frame_since) /* wl_pointer.frame will arr
 
 ```cpp
 toplevel->on_configure = [&](xdg::Toplevel&, int32_t w, int32_t h, kamiwayland::Array states) {
-    for (auto st : states.as<xdg::ToplevelState>())
-        if (st == xdg::ToplevelState::maximized) maximized = true;
+    maximized = std::ranges::contains(states.as<xdg::ToplevelState>(), xdg::ToplevelState::maximized);
 };
 ```
 
 Elements are copied out one at a time, so no alignment is assumed; a trailing partial element is ignored.
 
-`states.as<T>()` is a `forward_range` (`<algorithm>`, range-`for`, `std::views` all work), including piped straight
-off the temporary — `states.as<T>() | std::views::filter(...)` needs no named variable.
+`states.as<T>()` is a sized, borrowed forward view. Range-for, algorithms, and
+view pipelines can consume it directly. Iterators refer to the event's storage
+and remain valid until the handler returns. Copy values to retain them longer.
 
 **Event callbacks:**
 
@@ -192,6 +189,11 @@ static_assert(wl::Pointer::event_names.size() == 11);
 
 **Errors:**
 
+A failed transport read or write ends the display connection. The socket wakes a polling
+loop even if the request failed locally before sending any bytes. Subsequent requests
+are suppressed. Blocking dispatch, nonblocking dispatch, and round trips report the
+retained error through their existing result.
+
 `wl_display.error` is fatal — the connection is finished. The message names the object and, where the interface
 declares an `error` enum, the code:
 
@@ -205,18 +207,16 @@ the error name is what tells you which rule you broke.
 **Event loop:**
 
 ```cpp
-struct pollfd pfd{display.fd(), POLLIN, 0};
 while (running) {
-    while (display.has_buffered()) {
-        if (auto r = display.dispatch_once(); !r) { /* handle */ }
-    }
-    if (poll(&pfd, 1, -1) < 0 || !(pfd.revents & POLLIN)) break;
-    if (auto r = display.dispatch_once(); !r) { /* handle */ }
+    if (auto r = display.dispatch_once(); !r) { /* report r.error() and exit */ break; }
 }
 ```
 
-A single `recvmsg` can deliver multiple messages. The inner drain loop is necessary — without it you will sleep in
-`poll` while messages sit unprocessed in the buffer.
+For a single-threaded external loop, call `dispatch_available()` before the first wait
+and whenever `display.fd()` is readable. It dispatches a batch of complete events,
+keeping any partial message for the next call. The initial call handles events already
+buffered by a startup round trip. Receive is nonblocking on this path. Requests still
+write synchronously.
 
 ---
 
@@ -331,8 +331,7 @@ if (wl::has(mode, wl::OutputMode::current))       { ... }
 
 ### Error handling
 
-Every fallible call returns `std::expected<T, std::string>` rather than surfacing errors through a global display error
-state:
+Connecting, dispatching, and waiting for a round trip return `std::expected`. A generated request records a transport failure on the display. The next dispatch or round trip returns that error.
 
 ```cpp
 auto result = kamiwayland::Display::connect();

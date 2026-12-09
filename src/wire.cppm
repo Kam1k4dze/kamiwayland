@@ -114,7 +114,7 @@ namespace wire {
 class SpanReader {
     const std::byte* m_cur;
     const std::byte* m_end;
-    bool              m_ok = true;
+    bool             m_ok = true;
 
 public:
     explicit SpanReader(std::span<const std::byte> s) noexcept : m_cur(s.data()), m_end(s.data() + s.size()) {}

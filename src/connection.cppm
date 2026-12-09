@@ -56,6 +56,7 @@ public:
     Connection() = default;
     ~Connection() {
         if (m_fd >= 0) ::close(m_fd);
+        close_pending_fds();
     }
 
     Connection(const Connection&) = delete;
@@ -64,14 +65,19 @@ public:
     Connection(Connection&& o) noexcept
         : m_fd(std::exchange(o.m_fd, -1))
         , m_recv_buf(std::move(o.m_recv_buf))
-        , m_fd_queue(std::move(o.m_fd_queue)) {}
+        , m_recv_head(std::exchange(o.m_recv_head, 0))
+        , m_fd_queue(std::move(o.m_fd_queue))
+        , m_fd_head(std::exchange(o.m_fd_head, 0)) {}
 
     Connection& operator=(Connection&& o) noexcept {
         if (this != &o) {
             if (m_fd >= 0) ::close(m_fd);
+            close_pending_fds();
             m_fd = std::exchange(o.m_fd, -1);
             m_recv_buf = std::move(o.m_recv_buf);
+            m_recv_head = std::exchange(o.m_recv_head, 0);
             m_fd_queue = std::move(o.m_fd_queue);
+            m_fd_head = std::exchange(o.m_fd_head, 0);
         }
         return *this;
     }
@@ -233,9 +239,20 @@ public:
     }
 
 private:
+    friend class Display;
+
+    void close_pending_fds() noexcept {
+        for (int fd : std::span(m_fd_queue).subspan(m_fd_head))
+            ::close(fd);
+    }
+
+    void shutdown() noexcept { ::shutdown(m_fd, SHUT_RDWR); }
+
+    std::expected<void, std::string> read_available() { return recv_some(MSG_DONTWAIT); }
+
     explicit Connection(int fd) : m_fd(fd) {}
 
-    [[nodiscard]] std::expected<void, std::string> recv_some() {
+    [[nodiscard]] std::expected<void, std::string> recv_some(int flags = 0) {
         if (m_recv_head > 0) {
             m_recv_buf.erase(m_recv_buf.begin(), m_recv_buf.begin() + m_recv_head);
             m_recv_head = 0;
@@ -253,27 +270,33 @@ private:
                    .msg_controllen = cmsg_buf.size(),
                    .msg_flags = 0};
 
-        const ssize_t n = ::recvmsg(m_fd, &hdr, 0);
+        ssize_t n;
+        do {
+            hdr.msg_controllen = cmsg_buf.size();
+            hdr.msg_flags = 0;
+            n = ::recvmsg(m_fd, &hdr, MSG_CMSG_CLOEXEC | flags);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0 && (flags & MSG_DONTWAIT) && (errno == EAGAIN || errno == EWOULDBLOCK)) return {};
         if (n < 0) return std::unexpected(std::format("recvmsg: {}", ::strerror(errno)));
         if (n == 0) return std::unexpected("connection closed by compositor");
 
-        // Per unix(7): a too-small control buffer truncates the SCM_RIGHTS fd list
-        // and sets MSG_CTRUNC. Silently continuing would desync take_fd() from the
-        // byte stream's own idea of which fds arrived with which message, handing
-        // out wrong fds to later events - fatal for this connection.
-        if (hdr.msg_flags & MSG_CTRUNC)
-            return std::unexpected("recvmsg: ancillary data (file descriptors) truncated, control buffer too small");
-
-        m_recv_buf.append_range(std::span{reinterpret_cast<const std::byte*>(buf.data()), static_cast<size_t>(n)});
-
+        // A truncated SCM_RIGHTS message still transfers the descriptors that fit.
         for (cmsghdr* cmsg = CMSG_FIRSTHDR(&hdr); cmsg; cmsg = CMSG_NXTHDR(&hdr, cmsg)) {
             if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
                 const auto  n_fds = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
                 const auto* data = reinterpret_cast<const int*>(CMSG_DATA(cmsg));
-                m_fd_queue.append_range(std::span{data, n_fds});
+                if (hdr.msg_flags & MSG_CTRUNC) {
+                    for (int fd : std::span{data, n_fds})
+                        ::close(fd);
+                } else {
+                    m_fd_queue.append_range(std::span{data, n_fds});
+                }
             }
         }
 
+        if (hdr.msg_flags & MSG_CTRUNC)
+            return std::unexpected("recvmsg: ancillary data (file descriptors) truncated, control buffer too small");
+        m_recv_buf.append_range(std::span{reinterpret_cast<const std::byte*>(buf.data()), static_cast<size_t>(n)});
         return {};
     }
 

@@ -1,5 +1,4 @@
 #include <sys/mman.h>
-#include <poll.h>
 #include <unistd.h>
 
 import kamiwayland;
@@ -123,10 +122,7 @@ int main() {
     app.toplevel->on_configure = [&](xdg::Toplevel&, int32_t w, int32_t h, kamiwayland::Array states) {
         if (w > 0) app.nwidth = w;
         if (h > 0) app.nheight = h;
-        // states is untyped on the wire; name the enum to read it
-        app.maximized = false;
-        for (auto st : states.as<xdg::ToplevelState>())
-            if (st == xdg::ToplevelState::maximized) app.maximized = true;
+        app.maximized = std::ranges::contains(states.as<xdg::ToplevelState>(), xdg::ToplevelState::maximized);
     };
 
     app.xdg_surface->on_configure = [&](xdg::Surface& surf, uint32_t serial) {
@@ -152,20 +148,7 @@ int main() {
 
     app.surface->commit(); // trigger initial configure
 
-    struct pollfd pfd{display.fd(), POLLIN, 0};
-
     while (app.running) {
-        // Drain already-buffered messages before sleeping on the socket
-        while (display.has_buffered()) {
-            if (auto r = display.dispatch_once(); !r) {
-                std::print(std::cerr, "error: {}\n", r.error());
-                return 1;
-            }
-            if (!app.running) return 0;
-        }
-
-        if (poll(&pfd, 1, -1) < 0 || !(pfd.revents & POLLIN)) break;
-
         if (auto r = display.dispatch_once(); !r) {
             std::print(std::cerr, "error: {}\n", r.error());
             return 1;

@@ -199,7 +199,6 @@ static std::string emit_enum(const kscanner::Enum& en, const kscanner::Interface
     return out;
 }
 
-
 // A one-shot completion object: no requests of its own, exactly one event, and that
 // event is a destructor. wl_callback is the only interface shaped this way today, but
 // the check is structural rather than a name match, so a future interface with the
@@ -231,12 +230,11 @@ static CbSig event_cb_sig(const kscanner::Message& ev, const kscanner::Interface
 
 // A request that creates a one-shot takes a completion callback instead of returning
 // the object; the Display owns it and reaps it once the event has fired.
-static std::string emit_one_shot_factory(const kscanner::Message& req, size_t nid, const std::string& pfx,
-                                         const kscanner::Interface& iface, const kscanner::Protocol& proto,
-                                         const kscanner::Interface& target) {
-    const std::string cls = class_name(req.args[nid].interface, pfx);
-    const auto&       ev = target.events[0];
-    const CbSig       sig = event_cb_sig(ev, target, proto, pfx);
+static std::string emit_one_shot_factory(const kscanner::Message& req, size_t nid, const std::string& pfx, const kscanner::Interface& iface,
+                                         const kscanner::Protocol& proto, const kscanner::Interface& target) {
+    const std::string  cls = class_name(req.args[nid].interface, pfx);
+    const auto&        ev = target.events[0];
+    const CbSig        sig = event_cb_sig(ev, target, proto, pfx);
     const std::string &cb_types = sig.types, &cb_params = sig.params, &cb_fwd = sig.fwd;
 
     std::string params, send_args;
@@ -256,8 +254,8 @@ static std::string emit_one_shot_factory(const kscanner::Message& req, size_t ni
     out += std::format("    void {}({}) {{\n", req.name, params);
     if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
     out += std::format("        auto obj = alloc_object<{}>(m_version);\n", cls);
-    out += std::format("        obj->on_{} = [cb = std::move(on_{})]({}&{}{}) {{\n", ev.name, ev.name, cls,
-                       cb_params.empty() ? "" : ", ", cb_params);
+    out += std::format("        obj->on_{} = [cb = std::move(on_{})]({}&{}{}) {{\n", ev.name, ev.name, cls, cb_params.empty() ? "" : ", ",
+                       cb_params);
     out += std::format("            if (cb) cb({});\n        }};\n", cb_fwd);
     out += std::format("        send({}{});\n", req.opcode, send_args.empty() ? "" : ", " + send_args);
     out += "        own_object(std::move(obj));\n    }\n\n";
@@ -324,7 +322,8 @@ static std::string emit_template_bind(const kscanner::Message& req, const std::s
     }();
     out += "    template<kamiwayland::WaylandInterface T>\n";
     out += std::format("    bool try_{}(std::string_view iface, {}, std::unique_ptr<T>& target,\n"
-                       "                  uint32_t min_version = 1) {{\n", req.name, params);
+                       "                  uint32_t min_version = 1) {{\n",
+                       req.name, params);
     out += "        if (iface != T::interface_name) return false;\n";
     out += "        if (version < min_version) {\n";
     out += "            std::println(std::cerr,\n"
@@ -436,8 +435,8 @@ static std::string emit_dispatch(const kscanner::Interface& iface, const std::st
     // the switch's default case below, just with no cases to fall through first.
     if (iface.events.empty()) {
         return "    void dispatch(uint16_t opcode, std::span<const std::byte>) override {\n"
-              "        m_display.report_unknown_opcode(interface_name, m_id, opcode);\n"
-              "    }\n";
+               "        m_display.report_unknown_opcode(interface_name, m_id, opcode);\n"
+               "    }\n";
     }
 
     std::string cases;
@@ -470,8 +469,8 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
     // when an event arrives for an id this client already destroyed locally (see
     // Object::m_event_fd_counts and Display::m_zombies). Omitted (Object's default
     // {}) when no event here carries any fd.
-    bool                   any_event_has_fd = false;
-    std::vector<uint8_t>   fd_counts;
+    bool                 any_event_has_fd = false;
+    std::vector<uint8_t> fd_counts;
     fd_counts.reserve(iface.events.size());
     for (const auto& ev : iface.events) {
         uint8_t n = 0;
@@ -508,8 +507,8 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
         for (const auto& ev : iface.events)
             if (ev.since > 1) ev_since_by_name[sanitize(ev.name)] = ev.since;
 
-        std::string            sinces;
-        std::set<std::string>  matched_events;
+        std::string           sinces;
+        std::set<std::string> matched_events;
         for (const auto& req : iface.requests) {
             if (req.since <= 1) continue;
             std::string name = sanitize(req.name);
@@ -572,8 +571,7 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
     if (dtor) {
         // A destructor can itself be version-gated (wl_pointer.release is since 3).
         // Below that the opcode does not exist: drop it locally rather than send.
-        const std::string guard =
-            dtor->since > 1 ? std::format("if (m_version >= {}) ", dtor->since) : std::string{};
+        const std::string guard = dtor->since > 1 ? std::format("if (m_version >= {}) ", dtor->since) : std::string{};
         out += std::format("    void destroy() {{ if (!m_destroyed) {{ m_destroyed = true; {}send({}); }} }}\n"
                            "    ~{}() override {{ destroy(); }}\n\n",
                            guard, dtor->opcode, cname);
@@ -595,25 +593,24 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
 // wl_display's own one-shot requests (sync -> wl_callback) take the same shape as
 // emit_one_shot_factory, but as a free function: there is no Object to own the
 // callback, so it goes straight into the Display.
-static std::string emit_display_one_shot(const kscanner::Message& req, size_t nid, const std::string& pfx,
-                                         const kscanner::Protocol& proto, const kscanner::Interface& target) {
+static std::string emit_display_one_shot(const kscanner::Message& req, size_t nid, const std::string& pfx, const kscanner::Protocol& proto,
+                                         const kscanner::Interface& target) {
     const std::string cls = class_name(req.args[nid].interface, pfx);
     const auto&       ev = target.events[0];
     const CbSig       sig = event_cb_sig(ev, target, proto, pfx);
 
     std::string out;
-    out += std::format("inline void {}(kamiwayland::Display& d, std::function<void({})> on_{}) {{\n", sanitize(req.name),
-                       sig.types, ev.name);
+    out +=
+        std::format("inline void {}(kamiwayland::Display& d, std::function<void({})> on_{}) {{\n", sanitize(req.name), sig.types, ev.name);
     out += std::format("    auto obj = d.request_object<{}>({});\n", cls, req.opcode);
-    out += std::format("    obj->on_{} = [cb = std::move(on_{})]({}&{}{}) {{\n", ev.name, ev.name, cls,
-                       sig.params.empty() ? "" : ", ", sig.params);
+    out += std::format("    obj->on_{} = [cb = std::move(on_{})]({}&{}{}) {{\n", ev.name, ev.name, cls, sig.params.empty() ? "" : ", ",
+                       sig.params);
     out += std::format("        if (cb) cb({});\n    }};\n", sig.fwd);
     out += "    d.own(std::move(obj));\n}\n\n";
     return out;
 }
 
-static std::string emit_display_helpers(const kscanner::Interface& display_iface, const std::string& pfx,
-                                        const kscanner::Protocol& proto) {
+static std::string emit_display_helpers(const kscanner::Interface& display_iface, const std::string& pfx, const kscanner::Protocol& proto) {
     std::string out;
     for (const auto& en : display_iface.enums)
         out += emit_enum(en, display_iface, pfx);
