@@ -650,10 +650,10 @@ static std::string emit_interface(const kscanner::Interface& iface, const std::s
             out += std::format("    kamiwayland::GlobalEventHandler<{}> on_global;\n", cname);
             continue;
         }
-        std::string sig = cname + "&";
+        std::string sig = cname;
         for (const auto& arg : ev.args)
             sig += ", " + ev_cb_type(arg, iface, types);
-        out += std::format("    kamiwayland::EventHandler<{}> on_{};\n", sig, ev.name);
+        out += std::format("    kamiwayland::ObjectEventHandler<{}> on_{};\n", sig, ev.name);
     }
     if (!iface.events.empty()) out += "\n";
 

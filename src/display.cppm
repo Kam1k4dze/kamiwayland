@@ -141,26 +141,51 @@ public:
     }
 };
 
-// Both callback signatures use the same event slot and dispatch lifetime.
-template<class Registry> class GlobalEventHandler : public EventHandler<Registry&, uint32_t, std::string_view, uint32_t> {
-    using Base = EventHandler<Registry&, uint32_t, std::string_view, uint32_t>;
+// A proxy dispatches its XML payload with the sender as the first argument.
+template<class Sender, class... Payload> class ObjectEventHandler : public EventHandler<Sender&, Payload...> {
+protected:
+    using Slot = EventHandler<Sender&, Payload...>;
 
-public:
-    using Base::operator=;
-
-    template<class F>
-        requires std::invocable<F&, GlobalAnnouncement<Registry>> && (!std::invocable<F&, Registry&, uint32_t, std::string_view, uint32_t>)
-    GlobalEventHandler& operator=(F fn) {
-        // Empty function pointers and std::function clear an installed handler.
+    template<class F, class Adapter> void assign_adapted(F fn, Adapter adapt) {
         if constexpr (requires { fn == nullptr; }) {
             if (fn == nullptr) {
-                Base::operator=(nullptr);
-                return *this;
+                Slot::operator=(nullptr);
+                return;
             }
         }
-        Base::operator=([fn = std::move(fn)](Registry & reg, uint32_t name, std::string_view iface, uint32_t version) mutable {
-            std::invoke(fn, GlobalAnnouncement<Registry>{reg, name, std::string(iface), version});
-        });
+        Slot::operator=(
+            [fn = std::move(fn), adapt](Sender & sender, Payload... args) mutable { adapt(fn, sender, std::forward<Payload>(args)...); });
+    }
+
+public:
+    using Slot::operator=;
+
+    template<class F>
+        requires(!std::invocable<F&, Sender&, Payload...>) && std::invocable<F&, Payload...>
+    ObjectEventHandler& operator=(F fn) {
+        assign_adapted(std::move(fn), [](F& f, Sender&, Payload... args) { std::invoke(f, std::forward<Payload>(args)...); });
+        return *this;
+    }
+};
+
+template<class Registry> class GlobalEventHandler : public ObjectEventHandler<Registry, uint32_t, std::string_view, uint32_t> {
+    using Base = ObjectEventHandler<Registry, uint32_t, std::string_view, uint32_t>;
+    using Slot = typename Base::Slot;
+
+public:
+    using Slot::operator=;
+
+    template<class F>
+        requires(!std::invocable<F&, Registry&, uint32_t, std::string_view, uint32_t>) &&
+                (std::invocable<F&, GlobalAnnouncement<Registry>> || std::invocable<F&, uint32_t, std::string_view, uint32_t>)
+    GlobalEventHandler& operator=(F fn) {
+        if constexpr (std::invocable<F&, GlobalAnnouncement<Registry>>) {
+            this->assign_adapted(std::move(fn), [](F& f, Registry& reg, uint32_t name, std::string_view iface, uint32_t version) {
+                std::invoke(f, GlobalAnnouncement<Registry>{reg, name, std::string(iface), version});
+            });
+        } else {
+            Base::operator=(std::move(fn));
+        }
         return *this;
     }
 };

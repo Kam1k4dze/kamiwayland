@@ -177,6 +177,19 @@ and remain valid until the handler returns. Copy values to retain them longer.
 **Event callbacks:**
 
 Assign a callable to `on_<event>` before the roundtrip that delivers the event.
+A generated proxy handler can take the XML event arguments alone or the sender
+followed by those arguments. A callable accepting both forms receives the sender.
+For `on_global`, the single-announcement form also takes precedence over
+the three payload arguments.
+
+```cpp
+pointer->on_frame = [&] { flush_pointer_frame(); };
+pointer->on_enter = [&](uint32_t serial, wl::Surface* surface, kamiwayland::Fixed x, kamiwayland::Fixed y) {
+    enter(surface, serial, x, y);
+};
+wm_base->on_ping = [](xdg::WmBase& wm, uint32_t serial) { wm.pong(serial); };
+```
+
 A handler may clear or replace itself, or release its proxy. Its callable and
 captures live until the call returns. References to a released proxy expire
 immediately. A nested dispatch sees the currently installed handler. The display
