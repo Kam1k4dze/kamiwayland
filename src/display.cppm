@@ -1,6 +1,6 @@
-export module kamiwayland:display;
-import :connection;
-import :wire;
+export module kamiwayland;
+export import :connection;
+export import :wire;
 import std;
 
 using std::uint16_t;

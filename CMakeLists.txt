@@ -29,7 +29,6 @@ add_library(kamiwayland)
 
 target_sources(kamiwayland
         PUBLIC FILE_SET CXX_MODULES FILES
-        src/kamiwayland.cppm
         src/wire.cppm
         src/connection.cppm
         src/display.cppm
