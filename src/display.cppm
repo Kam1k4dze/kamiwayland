@@ -479,9 +479,7 @@ public:
         if (it == m_objects.end() || it->second != &object) return;
         m_objects.erase(it);
         forget_owned_by(id);
-        // Client IDs remain reserved until delete_id. Their in-flight mentions
-        // resolve to null even when their own events carry no descriptors.
-        if (id < server_id_start || !event_fd_counts.empty()) m_zombies.insert_or_assign(id, event_fd_counts);
+        m_zombies.insert_or_assign(id, event_fd_counts);
     }
 
     // Owner id zero is reserved for display-scoped callbacks such as sync().
@@ -497,6 +495,10 @@ public:
             uint32_t id = m_free_ids.back();
             m_free_ids.pop_back();
             return id;
+        }
+        if (m_next_id == server_id_start) {
+            std::println(std::cerr, "kamiwayland: client object IDs exhausted");
+            std::abort();
         }
         return m_next_id++;
     }
@@ -546,8 +548,8 @@ private:
     Connection                       m_conn;
     std::optional<std::string>       m_error;
     std::flat_map<uint32_t, Object*> m_objects;
-    // Ids destroyed locally but not yet confirmed free by delete_id - see
-    // dispatch_once's use of this and unregister_object's docs.
+    // In-flight events may name a retired proxy. Keep its FD counts until
+    // delete_id for client IDs or the next new_id for the same server ID.
     std::flat_map<uint32_t, std::span<const uint8_t>>         m_zombies;
     std::vector<std::pair<uint32_t, std::unique_ptr<Object>>> m_owned;
     std::vector<uint32_t>                                     m_free_ids;

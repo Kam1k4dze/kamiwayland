@@ -201,7 +201,7 @@ wm_base->on_ping = [](xdg::WmBase& wm, uint32_t serial) { wm.pong(serial); };
 A handler may clear or replace itself, or release its proxy. Its callable and
 captures live until the call returns. References to a released proxy expire
 immediately. A nested dispatch sees the currently installed handler. The display
-must outlive dispatch.
+must outlive dispatch and every proxy held by the application.
 
 ```cpp
 seat->on_capabilities = [&](wl::Seat& s, wl::SeatCapability caps) {
@@ -213,7 +213,8 @@ if (auto r = display.roundtrip(); !r) { /* handle */ }
 
 A named object argument in an event is a borrowed pointer to its generated proxy.
 A nullable argument can be null on the wire. A reference to a locally retired
-client proxy can also arrive as null while its ID awaits acknowledgement.
+proxy can also arrive as null. Client IDs remain retired until `delete_id`
+acknowledges them. Server IDs remain retired until the server reuses the ID.
 The pointer expires if the proxy is released, including during nested dispatch.
 A typed `new_id` event such as `wl_data_device.data_offer` transfers ownership.
 
@@ -291,11 +292,11 @@ while (running) {
 }
 ```
 
-For a single-threaded external loop, call `dispatch_available()` before the first wait
+Use each display and its proxies on one thread. In an external loop, call `dispatch_available()` before the first wait
 and whenever `display.fd()` is readable. It dispatches a batch of complete events,
 keeping any partial message for the next call. The initial call handles events already
 buffered by a startup round trip. Receive is nonblocking on this path. Requests still
-write synchronously.
+write synchronously and can block that thread if the compositor stops reading.
 
 ---
 
