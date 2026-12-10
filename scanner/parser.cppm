@@ -16,7 +16,6 @@ struct Arg {
     std::string interface; // for object/new_id types
     std::string enum_ref;  // enum attribute (e.g. "format" or "output.transform")
     bool        nullable = false;
-    uint32_t    since = 1;
     std::string documentation;
 };
 
@@ -89,6 +88,27 @@ static void require_identifier(const char* xml_path, std::string_view name, bool
     }
 }
 
+// Enum constants use C integer notation and may name a signed 32-bit wire value.
+static uint32_t numeric_attribute(const tinyxml2::XMLElement* el, const char* xml_path, const char* attribute) {
+    const std::string_view name = attribute;
+    const char* raw = el->Attribute(attribute);
+    if (!raw) {
+        if (name == "since") return 1;
+        std::println(std::cerr, "{}:{}: <{}> requires attribute '{}'", xml_path, el->GetLineNum(), el->Name(), name);
+        std::exit(1);
+    }
+
+    const bool is_enum = name == "value";
+    char* end;
+    const auto value = std::strtoll(raw, &end, is_enum ? 0 : 10);
+    const auto minimum = is_enum ? std::numeric_limits<std::int32_t>::min() : 1;
+    if (end == raw || *end != '\0' || value < minimum || value > std::numeric_limits<uint32_t>::max()) {
+        std::println(std::cerr, "{}:{}: invalid {}='{}' on <{}>", xml_path, el->GetLineNum(), name, raw, el->Name());
+        std::exit(1);
+    }
+    return static_cast<uint32_t>(value);
+}
+
 static ArgType normalize_type(std::string_view t) {
     if (t == "int") return ArgType::int32;
     if (t == "uint") return ArgType::uint32;
@@ -158,7 +178,6 @@ static Arg parse_arg(const tinyxml2::XMLElement* el, const char* xml_path) {
     arg.enum_ref = get("enum");
     const char* nullable = el->Attribute("allow-null");
     arg.nullable = nullable && std::string_view(nullable) == "true";
-    if (const char* s = el->Attribute("since")) arg.since = std::stoul(s);
     return arg;
 }
 
@@ -170,7 +189,7 @@ static Message parse_message(const tinyxml2::XMLElement* el, uint16_t opcode, co
     m.opcode = opcode;
     const char* type = el->Attribute("type");
     m.is_destructor = type && std::string_view(type) == "destructor";
-    if (const char* s = el->Attribute("since")) m.since = std::stoul(s);
+    m.since = numeric_attribute(el, xml_path, "since");
     for (auto* a = el->FirstChildElement("arg"); a; a = a->NextSiblingElement("arg"))
         m.args.push_back(parse_arg(a, xml_path));
     return m;
@@ -201,14 +220,7 @@ Protocol parse(const char* xml_path) {
         iface.name = iface_el->Attribute("name") ? iface_el->Attribute("name") : "";
         iface.documentation = documentation(iface_el);
         require_identifier(xml_path, iface.name, false, "interface");
-        iface.version = iface_el->UnsignedAttribute("version");
-        // Mandatory, matching wayland-scanner - a silent 0 would bake
-        // interface_version = 0 into the generated class and turn a missing
-        // attribute into a runtime abort on the first version-gated request.
-        if (iface.version == 0) {
-            std::println(std::cerr, "{}: interface \"{}\" has no version attribute", xml_path, iface.name);
-            std::exit(1);
-        }
+        iface.version = numeric_attribute(iface_el, xml_path, "version");
 
         uint16_t req_op = 0;
         for (auto* el = iface_el->FirstChildElement("request"); el; el = el->NextSiblingElement("request"))
@@ -232,8 +244,7 @@ Protocol parse(const char* xml_path) {
                 e.name = entry->Attribute("name") ? entry->Attribute("name") : "";
                 e.documentation = documentation(entry);
                 require_identifier(xml_path, e.name, true, "enum entry");
-                const char* val = entry->Attribute("value");
-                e.value = val ? static_cast<uint32_t>(std::stoul(val, nullptr, 0)) : 0u;
+                e.value = numeric_attribute(entry, xml_path, "value");
                 en.entries.push_back(std::move(e));
             }
             iface.enums.push_back(std::move(en));
