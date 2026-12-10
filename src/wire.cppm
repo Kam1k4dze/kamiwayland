@@ -62,6 +62,7 @@ public:
         return *this << std::to_underlying(v);
     }
 
+    // The caller supplies NUL-free text. The encoder appends the terminator.
     MsgBuf& operator<<(std::string_view s) {
         auto len = static_cast<uint32_t>(s.size() + 1); // +1 for null terminator
         append4(len);

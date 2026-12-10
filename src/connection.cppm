@@ -117,12 +117,9 @@ public:
 
     [[nodiscard]] std::expected<void, std::string> send(uint32_t obj_id, uint16_t opcode, std::span<const std::byte> payload,
                                                         std::span<const int> fds = {}) {
-        // Matches libwayland-client/-server's own fixed limit (WL_MAX_MESSAGE_SIZE),
-        // not the 16-bit length field's raw 0xFFFF capacity - a real compositor
-        // kills the connection past this regardless of its own buffer size.
-        constexpr std::size_t max_msg_size = 4096u;
-        if (payload.size() + 8 > max_msg_size)
-            return std::unexpected(std::format("message too large: {} bytes (max {})", payload.size() + 8, max_msg_size));
+        if (payload.size() > max_msg_size - 8)
+            return std::unexpected(std::format("message too large: {} payload bytes (max {})", payload.size(), max_msg_size - 8));
+        if (payload.size() % 4 != 0) return std::unexpected(std::format("unaligned payload size: {}", payload.size()));
 
         std::array<uint32_t, 2> header{obj_id, (static_cast<uint32_t>(payload.size() + 8) << 16) | opcode};
 
@@ -199,7 +196,7 @@ public:
         const uint16_t opcode = static_cast<uint16_t>(size_op & 0xFFFFu);
         const uint32_t msg_size = size_op >> 16;
 
-        if (msg_size < 8) return std::unexpected(std::format("malformed message: size={}", msg_size));
+        if (!valid_size(msg_size)) return std::unexpected(std::format("malformed message: size={}", msg_size));
 
         while (m_recv_buf.size() - m_recv_head < msg_size) {
             if (auto r = recv_some(); !r) return std::unexpected(r.error());
@@ -222,7 +219,9 @@ public:
         if (avail < 8) return false;
         uint32_t size_op;
         std::memcpy(&size_op, m_recv_buf.data() + m_recv_head + 4, 4);
-        return avail >= (size_op >> 16);
+        const uint32_t size = size_op >> 16;
+        // An invalid header is ready for recv_one() to report immediately.
+        return !valid_size(size) || avail >= size;
     }
 
     // Consume the next fd from the stream in arrival order.
@@ -240,6 +239,8 @@ public:
 
 private:
     friend class Display;
+    static constexpr uint32_t max_msg_size = 4096; // libwayland's WL_MAX_MESSAGE_SIZE, including the header
+    static constexpr bool     valid_size(uint32_t size) { return size >= 8 && size <= max_msg_size && size % 4 == 0; }
 
     void close_pending_fds() noexcept {
         for (int fd : std::span(m_fd_queue).subspan(m_fd_head))

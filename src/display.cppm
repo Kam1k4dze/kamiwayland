@@ -343,11 +343,14 @@ private:
     friend class Display;
     void                   require_live() const;
     bool                   same_display(const Object* arg) const;
+    bool                   valid_string(std::optional<std::string_view> text) const;
     template<class T> bool valid_argument(const T& arg) const {
         if constexpr (std::is_convertible_v<const T&, const Object&>)
             return same_display(&arg);
         else if constexpr (std::is_convertible_v<T, const Object*>)
             return same_display(arg);
+        else if constexpr (std::is_convertible_v<const T&, std::optional<std::string_view>>)
+            return valid_string(arg);
         else
             return true;
     }
@@ -616,6 +619,12 @@ inline bool Object::same_display(const Object* arg) const {
     if (&arg->m_display == &m_display) return true;
     if (!m_display.m_error)
         m_display.transport_failure(std::format("{} request used {} from a different display", interface(), arg->interface()));
+    return false;
+}
+
+inline bool Object::valid_string(std::optional<std::string_view> text) const {
+    if (!text || !text->contains('\0')) return true;
+    if (!m_display.m_error) m_display.transport_failure(std::format("{} request contains a string with an embedded NUL", interface()));
     return false;
 }
 
