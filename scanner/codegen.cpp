@@ -558,8 +558,6 @@ static std::string trace_table(std::string_view name, const std::vector<kscanner
                 case fd:
                     signature += 'h';
                     break;
-                default:
-                    std::abort();
             }
         }
         out += std::format("{{\"{}\", \"{}\"}},", msg.name, signature);

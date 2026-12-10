@@ -8,11 +8,11 @@ using std::uint32_t;
 
 export namespace kscanner {
 
-enum class ArgType { int32, uint32, fixed, string, object, new_id, array, fd, unknown };
+enum class ArgType { int32, uint32, fixed, string, object, new_id, array, fd };
 
 struct Arg {
     std::string name;
-    ArgType     type = ArgType::unknown;
+    ArgType     type;
     std::string interface; // for object/new_id types
     std::string enum_ref;  // enum attribute (e.g. "format" or "output.transform")
     bool        nullable = false;
@@ -109,7 +109,13 @@ static uint32_t numeric_attribute(const tinyxml2::XMLElement* el, const char* xm
     return static_cast<uint32_t>(value);
 }
 
-static ArgType normalize_type(std::string_view t) {
+static ArgType parse_arg_type(const tinyxml2::XMLElement* el, const char* xml_path) {
+    const char* raw = el->Attribute("type");
+    if (!raw) {
+        std::println(std::cerr, "{}:{}: <arg> requires attribute 'type'", xml_path, el->GetLineNum());
+        std::exit(1);
+    }
+    const std::string_view t = raw;
     if (t == "int") return ArgType::int32;
     if (t == "uint") return ArgType::uint32;
     if (t == "fixed") return ArgType::fixed;
@@ -118,7 +124,8 @@ static ArgType normalize_type(std::string_view t) {
     if (t == "new_id") return ArgType::new_id;
     if (t == "array") return ArgType::array;
     if (t == "fd") return ArgType::fd;
-    return ArgType::unknown;
+    std::println(std::cerr, "{}:{}: invalid argument type '{}'", xml_path, el->GetLineNum(), t);
+    std::exit(1);
 }
 
 // XML indentation surrounds the prose. Relative indentation inside examples is significant.
@@ -164,15 +171,13 @@ static std::string documentation(const tinyxml2::XMLElement* el) {
 }
 
 static Arg parse_arg(const tinyxml2::XMLElement* el, const char* xml_path) {
-    Arg  arg;
     auto get = [&](const char* attr) -> std::string {
         const char* v = el->Attribute(attr);
         return v ? v : "";
     };
-    arg.name = get("name");
+    Arg arg{.name = get("name"), .type = parse_arg_type(el, xml_path)};
     arg.documentation = documentation(el);
     require_identifier(xml_path, arg.name, false, "argument");
-    arg.type = normalize_type(get("type"));
     arg.interface = get("interface");
     if (!arg.interface.empty()) require_identifier(xml_path, arg.interface, false, "argument interface");
     arg.enum_ref = get("enum");
