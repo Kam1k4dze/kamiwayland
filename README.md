@@ -101,49 +101,48 @@ if (!result) { std::print(std::cerr, "error: {}\n", result.error()); return 1; }
 auto& display = *result;
 ```
 
-**Enumerate globals:**
+**Bind globals:**
 
 ```cpp
 auto registry = wl::get_registry(display);
+if (auto r = display.roundtrip(); !r) { std::println(std::cerr, "{}", r.error()); return 1; }
 
-std::unique_ptr<wl::Compositor> compositor;
-std::unique_ptr<wl::Shm>        shm;
-
-registry->on_global = [&](wl::Registry& reg, uint32_t name, std::string_view iface, uint32_t ver) {
-    if (reg.try_bind<wl::Compositor>(iface, name, ver, compositor)) return;
-    if (reg.try_bind<wl::Shm>(iface, name, ver, shm)) return;
-};
-if (auto r = display.roundtrip(); !r) { /* handle */ }
+kamiwayland::Global<wl::Compositor> compositor;
+kamiwayland::Global<wl::Shm> shm;
+if (!compositor.try_bind(*registry, wl::Surface::damage_buffer_since) || !shm.try_bind(*registry)) {
+    std::println(std::cerr, "need wl_compositor v4 and wl_shm");
+    return 1;
+}
 ```
 
-`try_bind<T>` binds a matching global at the lower of the advertised version and
-`T::interface_version`. It returns true after assigning the proxy to `target`.
-Pass `min_version` when the client requires a particular request or event.
-A mismatched interface or insufficient version leaves `target` unchanged.
+The round trip collects the initial global announcements. A surface inherits its
+compositor’s version, so requiring version 4 here lets the client call
+`damage_buffer()` on every surface it creates.
+
+If the client can also draw on older compositors, it can bind with the default
+minimum of 1 and check the surface version before using `damage_buffer()`.
+In this example, buffer and surface coordinates coincide.
 
 ```cpp
-// wl_surface.damage_buffer is since 4
-reg.try_bind<wl::Compositor>(iface, name, ver, compositor, 4);
+if (surface->version() >= wl::Surface::damage_buffer_since)
+    surface->damage_buffer(x, y, w, h);
+else
+    surface->damage(x, y, w, h);
 ```
 
-Where support is optional, test it. Every request or event with `since > 1` gets a constant:
+To handle globals that appear or disappear while the client is running, install
+`on_global` and `on_global_remove` handlers. `Global<T>` remembers the registry
+name so the removal handler can identify the selected proxy.
 
-```cpp
-if (surface->version() >= wl::Surface::damage_buffer_since) surface->damage_buffer(x, y, w, h);
-if (pointer->version() >= wl::Pointer::frame_since) /* wl_pointer.frame will arrive */;
-```
-
-A tracked binding keeps the selected proxy and its announcement name together.
-A one-argument `on_global` handler receives the announcement from the registry.
-`registry->globals()` returns a read-only span in announcement order. The
-registry updates it before either callback runs, even with no handler installed.
-Use the span before the next registry update, including nested dispatch. A copy
+`registry->globals()` lists the current announcements in arrival order. Both
+handlers see the updated list.
+The span is valid until the next registry update, including during nested dispatch. A copy
 of an announcement owns its interface string and borrows the registry. Binding a
 saved announcement checks that the name still advertises a compatible interface.
 
 ```cpp
 kamiwayland::Global<wl::Seat> seat;
-registry->on_global = [&](auto global) {
+registry->on_global = [&](const auto& global) {
     if (seat.try_bind(global, wl::Pointer::frame_since)) setup_seat(*seat);
 };
 registry->on_global_remove = [&](wl::Registry&, uint32_t name) {
@@ -151,14 +150,11 @@ registry->on_global_remove = [&](wl::Registry&, uint32_t name) {
 };
 ```
 
-`seat.try_bind(*registry, wl::Pointer::frame_since)` fills an empty slot with
-the first currently advertised compatible seat. Call it after initial discovery
-or after releasing a withdrawn seat to choose a replacement. A client handling
-several seats can iterate `registry->globals()` and bind each matching announcement.
-
-`try_bind` fills an empty slot. To deliberately switch to a newly announced
-global, use `try_replace`. A failed match and withdrawal of an older binding
-both preserve the selection. Use each tracked slot with one registry.
+After the selected seat disappears, `seat.try_bind(*registry, wl::Pointer::frame_since)`
+can select another compatible seat. While a seat is bound, `try_bind` keeps it.
+Use `seat.try_replace(global, wl::Pointer::frame_since)` to switch to another
+compatible seat from the same registry. To use several seats at once, iterate `registry->globals()` and bind
+each compatible seat separately.
 
 `wl::DataOffer::mime_types()` returns a span of advertised MIME types in arrival order.
 The offer owns the strings. Reacquire the span after the next `offer` event.
@@ -337,18 +333,15 @@ wl_registry_add_listener(registry, &registry_listener, NULL);  // last arg: void
 wl_display_roundtrip(display);
 ```
 
-**kamiwayland** — `try_bind<T>` matches on `T::interface_name`, writes the result into a `unique_ptr<T>` out
-parameter, caps the bound version at the minimum of the compositor-advertised and client-maximum versions, and takes
-no userdata:
+**kamiwayland**
 
 ```cpp
-std::unique_ptr<wl::Compositor> compositor;
-std::unique_ptr<wl::Seat>       seat;
+kamiwayland::Global<wl::Compositor> compositor;
+kamiwayland::Global<wl::Seat> seat;
 
-registry->on_global = [&](wl::Registry& reg, uint32_t name,
-                           std::string_view iface, uint32_t ver) {
-    if (reg.try_bind<wl::Compositor>(iface, name, ver, compositor)) return;
-    if (reg.try_bind<wl::Seat>(iface, name, ver, seat)) return;
+registry->on_global = [&](const auto& global) {
+    if (compositor.try_bind(global)) return;
+    seat.try_bind(global);
 };
 if (auto r = display.roundtrip(); !r) { /* r.error() */ }
 ```
@@ -433,10 +426,10 @@ DRM lease and retires the request. On the session lock's `finished` event, a cli
 Dropping one of these proxies releases its local bookkeeping. The compositor
 can retain the object until disconnect if the client omits the terminal request.
 
-`try_bind<T>` caps the bound version at the
-minimum of the compositor-advertised and client-maximum versions. Requests with a `since` attribute check the
-negotiated version at the call site and abort with a diagnostic rather than sending an invalid request the compositor
-will reject with a fatal error.
+`registry->bind<T>(name, version)` returns an owned proxy and caps the requested
+version at `T::interface_version`. `Global<T>` passes the advertised version.
+Version-gated requests check the bound version before sending and abort with a
+diagnostic if it is too low.
 
 ### Out of scope
 

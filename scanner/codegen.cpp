@@ -371,7 +371,6 @@ static std::string emit_template_bind(const kscanner::Message& req, const kscann
     }
     params += (params.empty() ? "" : ", ") + std::string("uint32_t version");
     std::string out;
-    // bind<T>: caps version at the negotiated interface version
     out += "    template<kamiwayland::WaylandInterface T>\n";
     out += std::format("    [[nodiscard]] std::unique_ptr<T> {}({}) {{\n", sanitize(req.name), params);
     if (req.since > 1) out += std::format("        version_check({}, \"{}\");\n", req.since, req.name);
@@ -379,29 +378,6 @@ static std::string emit_template_bind(const kscanner::Message& req, const kscann
     out += "        auto obj = alloc_object<T>(ver);\n";
     out += std::format("        {};\n", request_send(req, send_args));
     out += "        return obj;\n    }\n\n";
-    const std::string fwd = [&] {
-        std::string args;
-        for (const auto& arg : req.args) {
-            if (arg.type == new_id) continue;
-            args += (args.empty() ? "" : ", ") + sanitize(arg.name);
-        }
-        args += (args.empty() ? "" : ", ") + std::string("version");
-        return args;
-    }();
-    out += "    template<kamiwayland::WaylandInterface T>\n";
-    out += std::format("    bool try_{}(std::string_view iface, {}, std::unique_ptr<T>& target,\n"
-                       "                  uint32_t min_version = 1) {{\n",
-                       req.name, params);
-    out += "        if (iface != T::interface_name) return false;\n";
-    out += "        const auto supported = std::min(version, T::interface_version);\n";
-    out += "        if (supported < min_version) {\n";
-    out += "            std::println(std::cerr,\n"
-           "                         \"kamiwayland: {} can bind at version {}, but this client needs {}\",\n"
-           "                         T::interface_name, supported, min_version);\n";
-    out += "            return false;\n";
-    out += "        }\n";
-    out += std::format("        target = {}<T>({});\n", sanitize(req.name), fwd);
-    out += "        return true;\n    }\n\n";
     return out;
 }
 
