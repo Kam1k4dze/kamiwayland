@@ -11,9 +11,8 @@ export namespace kamiwayland {
 struct Fixed {
     int32_t raw;
 
-    // Matches libwayland's wl_fixed_from_double/to_int: from_double rounds to the
-    // nearest 1/256 rather than truncating, and as_int truncates toward zero via
-    // division rather than an arithmetic shift (which would floor negative values).
+    // As in libwayland, the scaled result must fit int32_t after rounding.
+    // Floating-point inputs must be finite. Halfway cases round away from zero.
     [[nodiscard]] static Fixed from_double(double d) noexcept { return {static_cast<int32_t>(std::round(d * 256.0))}; }
     [[nodiscard]] static Fixed from_int(int32_t i) noexcept { return {i * 256}; }
     [[nodiscard]] double       as_double() const noexcept { return raw / 256.0; }
