@@ -25,11 +25,11 @@ static constexpr float    BASE_SPEED = 600.0f;
 static constexpr float    KICK = BASE_SPEED * 2.0f;
 
 struct App {
-    std::unique_ptr<wl::Compositor>                      compositor;
-    std::unique_ptr<wl::Shm>                             shm;
-    std::unique_ptr<xdg::WmBase>                         wm_base;
-    std::unique_ptr<wl::Seat>                            seat; // input device group (keyboard, pointer, touch)
-    std::unique_ptr<xdg_decoration::DecorationManagerV1> deco_mgr;
+    kamiwayland::Global<wl::Compositor>                      compositor;
+    kamiwayland::Global<wl::Shm>                             shm;
+    kamiwayland::Global<xdg::WmBase>                         wm_base;
+    kamiwayland::Global<wl::Seat>                            seat; // input device group (keyboard, pointer, touch)
+    kamiwayland::Global<xdg_decoration::DecorationManagerV1> deco_mgr;
 
     std::unique_ptr<wl::Surface>                          surface;
     std::unique_ptr<xdg::Surface>                         xdg_surface;
@@ -41,7 +41,6 @@ struct App {
     // Double-buffered SHM: one pool, two buffer objects at different offsets.
     std::unique_ptr<wl::ShmPool> pool;
     void*                        base_pixels = nullptr; // mmap covering both slots
-    int                          shm_fd = -1;
     size_t                       frame_size = 0; // bytes per slot = stride * height
 
     struct Slot {
@@ -68,9 +67,19 @@ struct App {
     bool running = true;
     bool maximized = false;
     bool configured = false;
+    bool buffer_failed = false;
+
+    ~App() {
+        if (base_pixels) munmap(base_pixels, frame_size * 2);
+    }
 };
 
-static void create_buffers(App& app) {
+static bool create_buffers(App& app) {
+    // The pool size, including both slots, is a signed 32-bit wire argument.
+    if (app.width > std::numeric_limits<int32_t>::max() / 8 / app.height) {
+        std::println(std::cerr, "error: {} by {} exceeds the SHM pool size limit", app.width, app.height);
+        return false;
+    }
     app.slots[0].buffer.reset();
     app.slots[1].buffer.reset();
     app.pool.reset();
@@ -78,39 +87,34 @@ static void create_buffers(App& app) {
         munmap(app.base_pixels, app.frame_size * 2);
         app.base_pixels = nullptr;
     }
-    if (app.shm_fd >= 0) {
-        close(app.shm_fd);
-        app.shm_fd = -1;
-    }
 
     int32_t stride = app.width * 4;
     app.frame_size = static_cast<size_t>(stride) * app.height;
     size_t total = app.frame_size * 2;
 
-    app.shm_fd = memfd_create("bouncy_box", MFD_CLOEXEC);
-    if (app.shm_fd < 0 || ftruncate(app.shm_fd, static_cast<off_t>(total)) < 0) {
+    kamiwayland::OwnedFd shm_fd{memfd_create("bouncy_box", MFD_CLOEXEC)};
+    if (!shm_fd || ftruncate(shm_fd.get(), static_cast<off_t>(total)) < 0) {
         std::print(std::cerr, "error: shm setup failed: {}\n", std::strerror(errno));
-        app.running = false;
-        return;
+        return false;
     }
-    app.base_pixels = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, app.shm_fd, 0);
+    app.base_pixels = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd.get(), 0);
     if (app.base_pixels == MAP_FAILED) {
         std::print(std::cerr, "error: mmap failed: {}\n", std::strerror(errno));
         app.base_pixels = nullptr;
-        app.running = false;
-        return;
+        return false;
     }
 
-    app.pool = app.shm->create_pool(app.shm_fd, static_cast<int32_t>(total));
+    app.pool = app.shm->create_pool(shm_fd.get(), static_cast<int32_t>(total));
 
     for (int i = 0; i < 2; ++i) {
         auto& s = app.slots[i];
         auto  offset = static_cast<int32_t>(i * app.frame_size);
         s.pixels = static_cast<char*>(app.base_pixels) + offset;
         s.buffer = app.pool->create_buffer(offset, app.width, app.height, stride, wl::ShmFormat::argb8888);
-        s.buffer->on_release = [&s](wl::Buffer&) { s.busy = false; };
+        s.buffer->on_release = [&s]() { s.busy = false; };
         s.busy = false;
     }
+    return true;
 }
 
 static uint32_t hsv_to_argb(float h, float s, float v) {
@@ -221,7 +225,10 @@ static void on_frame(App& app, uint32_t ms) {
     if (app.nwidth != app.width || app.nheight != app.height) {
         app.width = app.nwidth;
         app.height = app.nheight;
-        create_buffers(app);
+        if (!create_buffers(app)) {
+            app.buffer_failed = true;
+            return;
+        }
     }
 
     auto& slot = app.slots[app.back];
@@ -240,9 +247,7 @@ static void on_frame(App& app, uint32_t ms) {
 }
 
 static void request_frame(App& app) {
-    // Fires once when the compositor is ready to show the next frame - this is what
-    // paces the render loop. Nothing to hold: the callback is destroyed by the
-    // compositor, so the library owns it and reaps it once it has fired.
+    // Each frame callback schedules one draw at the compositor’s pace.
     app.surface->frame([&app](uint32_t ms) { on_frame(app, ms); });
 }
 
@@ -259,22 +264,21 @@ int main() {
     App app;
 
     auto registry = wl::get_registry(display);
-    registry->on_global = [&](wl::Registry& reg, uint32_t name, std::string_view iface, uint32_t ver) {
-        if (reg.try_bind<wl::Compositor>(iface, name, ver, app.compositor)) return;
-        if (reg.try_bind<wl::Shm>(iface, name, ver, app.shm)) return;
-        if (reg.try_bind<xdg_decoration::DecorationManagerV1>(iface, name, ver, app.deco_mgr)) return;
-        if (reg.try_bind<xdg::WmBase>(iface, name, ver, app.wm_base)) {
+    registry->on_global = [&](const auto& global) {
+        if (app.compositor.try_bind(global)) return;
+        if (app.shm.try_bind(global)) return;
+        if (app.deco_mgr.try_bind(global)) return;
+        if (app.wm_base.try_bind(global)) {
             app.wm_base->on_ping = [](xdg::WmBase& wm, uint32_t serial) { wm.pong(serial); };
             return;
         }
-        if (reg.try_bind<wl::Seat>(iface, name, ver, app.seat)) {
-            // on_capabilities must be wired before roundtrip - initial event fires during it
-            app.seat->on_capabilities = [&](wl::Seat&, wl::SeatCapability caps) {
+        if (app.seat.try_bind(global)) {
+            // Install the handler before dispatching the seat’s initial capabilities.
+            app.seat->on_capabilities = [&](wl::Seat& seat, wl::SeatCapability caps) {
                 if (wl::has(caps, wl::SeatCapability::keyboard) && !app.keyboard) {
-                    app.keyboard = app.seat->get_keyboard();
-                    // wl_keyboard.keymap carries an fd. Left unhandled on purpose: we
-                    // don't use xkbcommon, and an fd nobody takes is closed for us.
-                    app.keyboard->on_key = [&](wl::Keyboard&, uint32_t, uint32_t, uint32_t key, wl::KeyboardKeyState state) {
+                    app.keyboard = seat.get_keyboard();
+                    // This example uses raw keycodes. Dispatch closes the unused keymap fd.
+                    app.keyboard->on_key = [&](uint32_t, uint32_t, uint32_t key, wl::KeyboardKeyState state) {
                         if (state != wl::KeyboardKeyState::pressed) return;
                         switch (key) {
                             case KEY_LEFT:
@@ -295,12 +299,12 @@ int main() {
                     };
                 }
                 if (wl::has(caps, wl::SeatCapability::pointer) && !app.pointer) {
-                    app.pointer = app.seat->get_pointer();
-                    app.pointer->on_motion = [&](wl::Pointer&, uint32_t, kamiwayland::Fixed sx, kamiwayland::Fixed sy) {
+                    app.pointer = seat.get_pointer();
+                    app.pointer->on_motion = [&](uint32_t, kamiwayland::Fixed sx, kamiwayland::Fixed sy) {
                         app.ptr_x = static_cast<float>(sx.as_double());
                         app.ptr_y = static_cast<float>(sy.as_double());
                     };
-                    app.pointer->on_button = [&](wl::Pointer&, uint32_t, uint32_t, uint32_t btn, wl::PointerButtonState state) {
+                    app.pointer->on_button = [&](uint32_t, uint32_t, uint32_t btn, wl::PointerButtonState state) {
                         if (btn != BTN_LEFT || state != wl::PointerButtonState::pressed) return;
                         float dx = app.ptr_x - (app.bx + BOX_SIZE / 2.0f);
                         float dy = app.ptr_y - (app.by + BOX_SIZE / 2.0f);
@@ -338,8 +342,8 @@ int main() {
         app.decoration->set_mode(xdg_decoration::ToplevelDecorationV1Mode::server_side);
     }
 
-    app.toplevel->on_close = [&](xdg::Toplevel&) { app.running = false; };
-    app.toplevel->on_configure = [&](xdg::Toplevel&, int32_t w, int32_t h, kamiwayland::Array states) {
+    app.toplevel->on_close = [&]() { app.running = false; };
+    app.toplevel->on_configure = [&](int32_t w, int32_t h, kamiwayland::Array states) {
         if (w > 0) app.nwidth = w;
         if (h > 0) app.nheight = h;
         app.maximized = std::ranges::contains(states.as<xdg::ToplevelState>(), xdg::ToplevelState::maximized);
@@ -351,7 +355,10 @@ int main() {
         if (!app.configured) {
             app.width = app.nwidth;
             app.height = app.nheight;
-            create_buffers(app);
+            if (!create_buffers(app)) {
+                app.buffer_failed = true;
+                return;
+            }
             app.configured = true;
             update_and_draw(app, app.slots[app.back], 0);
             request_frame(app); // register before commit
@@ -363,10 +370,11 @@ int main() {
 
     app.surface->commit();
 
-    while (app.running) {
+    while (app.running && !app.buffer_failed) {
         if (auto r = display.dispatch_once(); !r) {
             std::print(std::cerr, "error: {}\n", r.error());
             return 1;
         }
     }
+    return app.buffer_failed ? 1 : 0;
 }

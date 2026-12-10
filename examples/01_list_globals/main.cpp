@@ -2,10 +2,7 @@ import kamiwayland;
 import wl;
 import std;
 
-using std::uint32_t;
-
 int main() {
-    // connects to the running compositor via $WAYLAND_DISPLAY
     auto result = kamiwayland::Display::connect();
     if (!result) {
         std::print(std::cerr, "error: {}\n", result.error());
@@ -14,14 +11,11 @@ int main() {
     auto& display = *result;
 
     auto registry = wl::get_registry(display);
-    // on_global fires once per protocol object the compositor advertises (compositor, shm, seat, …)
-    registry->on_global = [](wl::Registry&, uint32_t name, std::string_view iface, uint32_t ver) {
-        std::println("{:4}  {}  v{}", name, iface, ver);
-    };
-
-    // Dispatch the initial registry announcements before exiting.
+    // Wait for the initial registry announcements before listing globals.
     if (auto r = display.roundtrip(); !r) {
         std::print(std::cerr, "error: {}\n", r.error());
         return 1;
     }
+    for (const auto& global : registry->globals())
+        std::println("{:4}  {}  v{}", global.name, global.interface, global.version);
 }
